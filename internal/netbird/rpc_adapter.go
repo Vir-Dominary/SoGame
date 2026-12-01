@@ -182,9 +182,15 @@ func (a *RPCAdapter) Enroll(ctx context.Context, request EnrollmentRequest) erro
 	loginRequest := &daemonpb.LoginRequest{
 		SetupKey:      string(request.SetupKey.value),
 		ManagementUrl: request.ManagementURL,
-		Hostname:      request.Hostname,
+		Hostname:       request.Hostname,
 		ProfileName:   stringPointer(request.ProfileID),
 		Username:      stringPointer(a.username),
+		// 显式关闭懒连接（NetBird daemon 默认 lazy=true：无出站流量时
+		// 不主动建立 peer 隧道）。游戏联机工具需要进房即连通：客户端
+		// 只做控制面 HTTP 轮询、从不主动向 100.x 网段发包，懒连接会让
+		// 房间双方永远停留在"连接中"（daemon 0/peers Connected、
+		// 无任何 ICE 候选），直到某侧应用碰巧发包才触发隧道。
+		LazyConnectionEnabled: boolPointer(false),
 	}
 	_, err := a.client.Login(ctx, loginRequest)
 	loginRequest.SetupKey = ""

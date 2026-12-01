@@ -153,3 +153,6 @@ func (s *ManagedProfileStore) list(ctx context.Context) ([]Profile, error) {
 }
 
 func stringPointer(value string) *string { return &value }
+
+// boolPointer 返回 value 的指针（protobuf optional 字段赋值辅助）。
+func boolPointer(value bool) *bool { return &value }
