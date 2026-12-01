@@ -128,7 +128,7 @@ NoRoom → Enrolling → ControlPlaneConnected → WaitingForPeer → Connecting
 | 包 | 职责 |
 |---|---|
 | `webui/` | Wails 绑定层：`app.go`（通用+经典模式）、`express.go`（极速协调器）、`express_windows.go`（Windows 组装） |
-| `session/` | 极速模式会话核心：状态机、注册事务补偿（自愈 repair 路径保留本地记录）、房主心跳、身份自愈、成员刷新（固定 5s；429 退避 15~60s 钳制；`Service.Close` 生命周期） |
+| `session/` | 极速模式会话核心：状态机、注册事务补偿（自愈 repair 路径保留本地记录）、房主心跳、身份自愈、成员刷新（固定 5s；429 退避 15~60s 钳制；`Service.Close` 生命周期）、**成员 keepalive 探测**（`keepalive.go`：NetBird v0.74 lazy connection 由 Management feature flag 强制开启且客户端无法关闭，session 层每 60s 向房间成员虚拟 IP 发 1 字节 UDP 探测（discard 端口 9）触发并保活 lazy 隧道——不发探测则房间永远停在"连接中"） |
 | `roomapi/` | Room API HTTP 客户端：幂等键、Retry-After 钳制（429 档 60s）、响应大小限制、`ErrInvalidRoomCode` 格式哨兵、Enrollment 防序列化/防打印 |
 | `netbird/` | daemon gRPC 适配器（`rpc/` 为 protoc 生成）、版本检查、恢复监控、profile 管理；`SetupKey` 类型（`String/Format/LogValue/MarshalJSON` 均 `[REDACTED]`） |
 | `nbdaemon/` | NetBird MSI 安装/修复/移除：签名校验、UAC 提权、服务生命周期 |
@@ -322,6 +322,7 @@ go run ./tools/room-api-mock/main.go   # 监听 127.0.0.1:9099，MOCK_RELAY_ENAB
 | 8 | ~~traefik accessLog 红线~~ | 生产 traefik 配置 | ✅ **完成（2026-11-26）**：`RequestPath` + `RequestLine` 字段 drop（实测日志路径已抹除为 `-`），其余字段保留观测 | 服务端低危 F-9 |
 | 9 | ~~CI 落地~~ | GitHub Actions | ✅ **完成（2026-11-26）**：`.github/workflows/ci.yml` 已入库（client vet+race、room-api CGO race），推送后首次运行需观察 | §7 流程风险 |
 | 10 | ~~Docker 镜像 digest 固定~~ | 发布机可访问 registry | ✅ **完成（2026-11-26）**：Dockerfile 基础镜像 pin digest（`golang:1.25-bookworm` 与 `debian:bookworm-slim`，经服务器实际 pull 验证） | 上轮接受项 L-21 |
+| 11 | **Management lazy connection feature flag 关闭**（可选根治） | legengen.top 服务器（netbird Management 配置/store） | ⏸ **可选**：NetBird v0.74 的 lazy connection 由 Management 服务端 feature flag 强制开启（daemon 日志："lazy connection manager is enabled by management feature flag"，客户端 Login/SetConfig 均无法覆盖）。客户端已用 session 层 keepalive 探测绕过（`internal/session/keepalive.go`，双机验证通过后无需服务器动作）；服务器侧关闭该 flag 仅让"不发包的第三方应用"也即连，属锦上添花。执行方式需在服务器上查证 0.74 Management 的 flag 存储（management 容器内 store/配置） | NAT 检测（2026-12-01） |
 
 **本地环境固化说明**：MinGW-w64 GCC 16.2 已固化于 `C:\mingw64`（POSIX threads + UCRT，
 winlibs 发行版）。room-api 测试与全量 race 门禁的本地执行方式：

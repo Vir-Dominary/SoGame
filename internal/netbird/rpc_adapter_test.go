@@ -25,12 +25,12 @@ import (
 	"strings"
 	"testing"
 
-	daemonpb "sogame/internal/netbird/rpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	daemonpb "sogame/internal/netbird/rpc"
 )
 
 type fakeRPCClient struct {
@@ -105,6 +105,11 @@ func TestRPCAdapterEnrollUsesManagedProfileAndClearsSetupKey(t *testing.T) {
 	}
 	if fake.loginRequest.GetManagementUrl() != "https://legengen.top" || fake.loginRequest.GetUsername() != `DESKTOP\alice` {
 		t.Fatalf("login request=%+v", fake.loginRequest)
+	}
+	// 懒连接语义字段保留声明（daemon 0.74.7 下由 Management feature flag
+	// 强制开启、本字段不生效；隧道触发靠 session 层 keepalive 探测）。
+	if fake.loginRequest.LazyConnectionEnabled == nil || *fake.loginRequest.LazyConnectionEnabled {
+		t.Fatalf("login request must declare LazyConnectionEnabled=false, got %+v", fake.loginRequest.LazyConnectionEnabled)
 	}
 }
 

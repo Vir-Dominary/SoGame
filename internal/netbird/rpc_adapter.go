@@ -25,11 +25,11 @@ import (
 	"io"
 	"time"
 
-	daemonpb "sogame/internal/netbird/rpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	daemonpb "sogame/internal/netbird/rpc"
 )
 
 const (
@@ -182,14 +182,16 @@ func (a *RPCAdapter) Enroll(ctx context.Context, request EnrollmentRequest) erro
 	loginRequest := &daemonpb.LoginRequest{
 		SetupKey:      string(request.SetupKey.value),
 		ManagementUrl: request.ManagementURL,
-		Hostname:       request.Hostname,
+		Hostname:      request.Hostname,
 		ProfileName:   stringPointer(request.ProfileID),
 		Username:      stringPointer(a.username),
-		// 显式关闭懒连接（NetBird daemon 默认 lazy=true：无出站流量时
-		// 不主动建立 peer 隧道）。游戏联机工具需要进房即连通：客户端
-		// 只做控制面 HTTP 轮询、从不主动向 100.x 网段发包，懒连接会让
-		// 房间双方永远停留在"连接中"（daemon 0/peers Connected、
-		// 无任何 ICE 候选），直到某侧应用碰巧发包才触发隧道。
+		// 显式声明关闭懒连接语义。注意（daemon 0.74.7 实测）：该字段
+		// 不改变 daemon 行为——lazy connection 由 Management 服务端的
+		// feature flag 强制开启（daemon 日志："lazy connection manager
+		// is enabled by management feature flag"，客户端 Login/SetConfig
+		// 均无法覆盖）。真正的隧道触发由 session 层的成员 keepalive
+		// 探测完成（internal/session/keepalive.go）；保留字段仅为前向
+		// 兼容——若未来 daemon 将其语义改为本地生效即可自动受益。
 		LazyConnectionEnabled: boolPointer(false),
 	}
 	_, err := a.client.Login(ctx, loginRequest)

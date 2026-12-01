@@ -28,16 +28,16 @@ import (
 	"time"
 	"unicode/utf8"
 
-	clientnetbird "sogame/internal/netbird"
 	"sogame/internal/logger"
+	clientnetbird "sogame/internal/netbird"
 	"sogame/internal/roomapi"
 	"sogame/internal/securestore"
 )
 
 const (
-	cleanupTimeout    = 5 * time.Second
-	commandTimeout    = 30 * time.Second
-	peerWaitTimeout   = 30 * time.Second
+	cleanupTimeout  = 5 * time.Second
+	commandTimeout  = 30 * time.Second
+	peerWaitTimeout = 30 * time.Second
 	// ownerHeartbeatInterval 房主心跳间隔;服务端 OwnerOfflineAfter 默认 5 分钟,
 	// 一分钟一跳,容忍四次网络抖动仍不会被误清扫。
 	ownerHeartbeatInterval = 60 * time.Second
@@ -141,6 +141,9 @@ type Service struct {
 	repairPolls       int
 	repairRunning     bool
 	lastRepairAttempt time.Time
+	// lastPeerKeepalive 上次成员 keepalive 探测时刻(见 keepalive.go):
+	// lazy connection 下房间隧道只能靠探测流量触发并保活。
+	lastPeerKeepalive time.Time
 	// closed 标记实例已关闭(Close 已调用):不再启动新的心跳/修复,
 	// 进行中的 goroutine 自行结束后实例可被 GC。
 	closed bool
@@ -345,6 +348,10 @@ func (s *Service) View(ctx context.Context) (RoomViewSnapshot, error) {
 			len(peerSnapshot.Peers)-len(view.Peers),
 			view.Session.State,
 		)
+
+		// lazy connection 语义下房间隧道只能靠探测流量触发并保活
+		//（见 keepalive.go 头注释）；View 是高频路径，内部自带节流。
+		s.maybeKeepaliveRoomPeers(view)
 	}
 	return view, nil
 }
@@ -961,7 +968,7 @@ func (s *Service) startOwnerHeartbeat() {
 						}
 					}
 					// 失败指数退避(60s→120s→120s…,封顶 2 分钟),成功复位;
-				// 封顶值必须恒小于服务端房主离线回收阈值(默认 5m)。
+					// 封顶值必须恒小于服务端房主离线回收阈值(默认 5m)。
 					if delay <= 0 {
 						delay = ownerHeartbeatInterval
 					} else if delay < ownerHeartbeatMaxBackoff {
@@ -1036,8 +1043,8 @@ type enrollmentTransaction struct {
 	// （UI 卡死在无记录态、房主心跳停 → 服务端 5 分钟回收）。
 	// daemon 侧回滚（Deregister/RemoveProfile）不受影响。
 	preserveLocalState bool
-	compensated         bool
-	cleanupFailures     int
+	compensated        bool
+	cleanupFailures    int
 }
 
 // compensate 按写入的严格逆序清理（tokens → metadata → codes，
