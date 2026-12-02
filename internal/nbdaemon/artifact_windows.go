@@ -34,6 +34,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"sogame/internal/platform"
 	releasebuild "sogame/internal/releasebuild"
 )
 
@@ -111,12 +112,16 @@ func powershellPath() string {
 			return candidate
 		}
 	}
-	return "powershell.exe"
+	// 回退同样必须是绝对路径：裸名会经 PATH 解析（H-7 红线的同类漏点，
+	// 管理员进程被 PATH 劫持的提权面）。
+	return `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
 }
 
 func authenticodeSignature(ctx context.Context, path string) (subject, thumbprint string, err error) {
 	const script = `$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath $env:SOGAME_SIGNATURE_PATH; [Console]::Out.Write(([pscustomobject]@{Status=$s.Status.ToString();Subject=$s.SignerCertificate.Subject;Thumbprint=$s.SignerCertificate.Thumbprint}|ConvertTo-Json -Compress))`
 	command := exec.CommandContext(ctx, powershellPath(), "-NoProfile", "-NonInteractive", "-Command", script)
+	// 主程序是 windowsgui 子系统：签名校验跑在主进程，必须隐藏控制台窗口。
+	command.SysProcAttr = platform.HiddenSysProcAttr()
 	command.Env = append(os.Environ(), "SOGAME_SIGNATURE_PATH="+path)
 	output, err := command.CombinedOutput()
 	if err != nil {

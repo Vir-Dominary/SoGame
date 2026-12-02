@@ -81,6 +81,9 @@ func PingHost(host string, timeout time.Duration) (time.Duration, error) {
 	}
 	// 参数经数组传给 exec（无 shell 拼接）；-w 控制单请求等待时长。
 	cmd := exec.Command(syspath.System32("ping.exe"), "-n", "1", "-w", strconv.Itoa(timeoutMs), host)
+	// 主程序是 windowsgui 子系统：必须隐藏子进程控制台，否则每次探测
+	// 都会闪现一个 ping 的黑框（诊断 D1/S1 与房间 ping 按钮共用此路径）。
+	cmd.SysProcAttr = HiddenSysProcAttr()
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	// ping 输出语种跟随系统显示语言，但不影响退出码语义。

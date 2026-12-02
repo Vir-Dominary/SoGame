@@ -125,10 +125,10 @@ func QueryFirewallRule(ctx context.Context, displayName string) (FirewallRuleSta
   }
 } catch { Write-Output '{"found":false}' }`
 	var payload struct {
-		Found  bool            `json:"found"`
+		Found   bool            `json:"found"`
 		Enabled json.RawMessage `json:"enabled"`
-		Allow  json.RawMessage `json:"allow"`
-		Iface  string          `json:"iface"`
+		Allow   json.RawMessage `json:"allow"`
+		Iface   string          `json:"iface"`
 	}
 	if err := runPSQueryJSON(ctx, map[string]string{"SOGAME_FW_RULE": displayName}, script, &payload); err != nil {
 		return FirewallRuleState{}, err
@@ -139,9 +139,9 @@ func QueryFirewallRule(ctx context.Context, displayName string) (FirewallRuleSta
 	// NetSecurity 枚举（实测 ConvertTo-Json 输出数字）：Enabled True=1/False=2；
 	// Action Allow=1/Block=2。兼容字符串形态（未来 PowerShell 序列化变化）。
 	return FirewallRuleState{
-		Found:         true,
-		Enabled:       psEnumIs(payload.Enabled, 1, "true", "enabled"),
-		Allow:         psEnumIs(payload.Allow, 1, "allow", "true"),
+		Found:          true,
+		Enabled:        psEnumIs(payload.Enabled, 1, "true", "enabled"),
+		Allow:          psEnumIs(payload.Allow, 1, "allow", "true"),
 		InterfaceAlias: payload.Iface,
 	}, nil
 }
@@ -168,9 +168,9 @@ func QueryNetworkProfile(ctx context.Context) (NetworkProfileInfo, error) {
   }
 } catch { Write-Output '{"found":false}' }`
 	var payload struct {
-		Found   bool `json:"found"`
-		Category int `json:"category"`
-		Action  int `json:"action"`
+		Found    bool `json:"found"`
+		Category int  `json:"category"`
+		Action   int  `json:"action"`
 	}
 	if err := runPSQueryJSON(ctx, nil, script, &payload); err != nil {
 		return NetworkProfileInfo{}, err
@@ -190,6 +190,9 @@ func runPSQueryJSON(ctx context.Context, env map[string]string, script string, o
 	defer cancel()
 	cmd := exec.CommandContext(ctx, syspath.System32(`WindowsPowerShell\v1.0\powershell.exe`),
 		"-NoProfile", "-NonInteractive", "-Command", script)
+	// 主程序是 windowsgui 子系统：不挂隐藏属性时每次查询都会为
+	// powershell 分配一个新控制台窗口（诊断连续弹黑框的直接根因）。
+	cmd.SysProcAttr = HiddenSysProcAttr()
 	cmd.Env = powershellEnv(env)
 	output, err := cmd.Output()
 	if err != nil {

@@ -284,10 +284,10 @@ export namespace diagnose {
 	    }
 	}
 	export class Report {
-	    Items: CheckItem[];
-	    Summary: string;
-	    Meta: string;
-	    Text: string;
+	    items: CheckItem[];
+	    summary: string;
+	    meta: string;
+	    text: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new Report(source);
@@ -295,10 +295,10 @@ export namespace diagnose {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.Items = this.convertValues(source["Items"], CheckItem);
-	        this.Summary = source["Summary"];
-	        this.Meta = source["Meta"];
-	        this.Text = source["Text"];
+	        this.items = this.convertValues(source["items"], CheckItem);
+	        this.summary = source["summary"];
+	        this.meta = source["meta"];
+	        this.text = source["text"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

@@ -34,8 +34,8 @@ import (
 
 	"sogame/internal/logger"
 	"sogame/internal/natdetect"
-	"sogame/internal/nic"
 	"sogame/internal/netbird"
+	"sogame/internal/nic"
 	"sogame/internal/platform"
 	"sogame/internal/session"
 	"sogame/internal/tap"
@@ -211,11 +211,15 @@ func (d *Deps) httpStatus(ctx context.Context, url string, timeout time.Duration
 
 // Report 是一轮诊断的完整产出。Text 是脱敏后的可复制文本
 //（由 RenderText 生成，前端"复制报告"直接使用）。
+// json tag 必须为小写字段名：Wails 桥接按 tag 序列化，前端读的正是
+// items/summary/meta/text（漏 tag 时序列化为大写 Items，前端读 items
+// 得 undefined，会把 diagProgress 流式积累的条目整体清空——
+// 表现为"诊断跑完了却显示无结果"）。
 type Report struct {
-	Items   []CheckItem
-	Summary string
-	Meta    string
-	Text    string
+	Items   []CheckItem `json:"items"`
+	Summary string      `json:"summary"`
+	Meta    string      `json:"meta"`
+	Text    string      `json:"text"`
 }
 
 // Run 执行一轮诊断：按层顺序运行检查项，逐项经 progress 上报（流式渲染），
