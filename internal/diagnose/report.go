@@ -21,6 +21,7 @@ package diagnose
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -62,22 +63,28 @@ func validateItems(items []CheckItem) []string {
 	return problems
 }
 
-// buildSummary 生成结论区（docs §8.3）：
-// 任一 blocking FAIL → 首个该项的解决方法；否则固定嫌疑集模板。
-// 禁止出现"一切正常"。
+// buildSummary 生成结论区（docs §8.3，2026-12-02 二次拍板精简）：
+// 每个问题项的条目内已各自携带"原因 + 解决方法"，结论区不重复——
+// 有 blocking 问题时一句话指引到对应项；全绿/仅提示时一句话收尾。
+// 禁止出现"一切正常"（全绿只陈述"本机检测范围内通过"）。
 func buildSummary(items []CheckItem) string {
+	failCount, warnCount := 0, 0
 	for _, item := range items {
-		if item.Verdict == VerdictFail && item.Impact == ImpactBlocking {
-			if item.FixSuggestion != "" {
-				return item.FixSuggestion
-			}
-			return item.Detail
+		switch {
+		case item.Verdict == VerdictFail && item.Impact == ImpactBlocking:
+			failCount++
+		case item.Verdict == VerdictWarn:
+			warnCount++
 		}
 	}
-	return "本机可检测范围内各段验证通过。剩余可能均不在本机可检测范围：" +
-		"对端环境、对端入站策略、中间设备应用层过滤。建议：" +
-		"① 请对端也运行一次诊断并对照两份报告；" +
-		"② 仍无法联机请复制诊断报告反馈开发者。"
+	switch {
+	case failCount > 0:
+		return "发现 " + strconv.Itoa(failCount) + " 个影响联机的问题，解决方法见上方对应项；处理后点「重新诊断」复检。"
+	case warnCount > 0:
+		return "本机检查通过；" + strconv.Itoa(warnCount) + " 个提示项不影响联机，可按需处理。"
+	default:
+		return "本机各项检查通过。"
+	}
 }
 
 // buildMeta 生成报告头（模式/版本/时间/汇总）。

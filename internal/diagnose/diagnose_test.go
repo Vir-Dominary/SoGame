@@ -159,9 +159,9 @@ func TestClassicAllGreen(t *testing.T) {
 			t.Errorf("%s = %s（%s），期望 PASS", id, item.Verdict, item.Detail)
 		}
 	}
-	// 全绿时结论必须落入嫌疑集模板（禁止"一切正常"）。
-	if !strings.Contains(report.Summary, "剩余可能") {
-		t.Fatalf("全绿时结论应为嫌疑集模板，got %s", report.Summary)
+	// 全绿时结论一句话收尾（2026-12-02 二次拍板精简）。
+	if !strings.Contains(report.Summary, "本机各项检查通过") {
+		t.Fatalf("全绿时结论应一句话收尾，got %s", report.Summary)
 	}
 	if strings.Contains(report.Summary, "一切正常") {
 		t.Fatal("结论禁止出现一切正常")
@@ -179,8 +179,9 @@ func TestClassicMissingAdapter(t *testing.T) {
 	if item.FixSuggestion == "" {
 		t.Fatal("FAIL 项必须携带解决方法")
 	}
-	if report.Summary != item.FixSuggestion {
-		t.Fatalf("结论应取首个 blocking FAIL 的解决方法")
+	// 结论一句话指引（不再整段复制解决方法文本）。
+	if !strings.Contains(report.Summary, "发现 1 个影响联机的问题") {
+		t.Fatalf("结论应一句话指引，got %s", report.Summary)
 	}
 }
 
@@ -300,8 +301,8 @@ func TestExpressAllGreen(t *testing.T) {
 	if v2.Verdict != VerdictSkip || v2.FixSuggestion == "" {
 		t.Errorf("V2 应为 SKIP 且带边界声明，got %+v", v2)
 	}
-	if !strings.Contains(report.Summary, "剩余可能") {
-		t.Errorf("全绿时结论应落入嫌疑集模板（不许说一切正常）：%s", report.Summary)
+	if !strings.Contains(report.Summary, "本机各项检查通过") {
+		t.Errorf("全绿时结论应一句话收尾：%s", report.Summary)
 	}
 	if strings.Contains(report.Text, "一切正常") {
 		t.Error("报告文本禁止出现一切正常")
@@ -343,8 +344,8 @@ func TestExpressPeerMissing(t *testing.T) {
 	if item := findItem(t, report.Items, "T1"); item.Verdict != VerdictFail {
 		t.Fatalf("对端不在虚拟网络应 FAIL，got %s", item.Verdict)
 	}
-	if !strings.Contains(report.Summary, "房间码一致") {
-		t.Errorf("结论应取 T1 的解决方法，got %s", report.Summary)
+	if !strings.Contains(report.Summary, "发现 1 个影响联机的问题") {
+		t.Errorf("结论应一句话指引，got %s", report.Summary)
 	}
 }
 
