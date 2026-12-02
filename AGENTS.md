@@ -134,13 +134,14 @@ NoRoom → Enrolling → ControlPlaneConnected → WaitingForPeer → Connecting
 | `nbdaemon/` | NetBird MSI 安装/修复/移除：签名校验、UAC 提权、服务生命周期 |
 | `securestore/` | DPAPI 加密存储：房间码、owner token、房间元数据（room.json，**元数据为明文 JSON**），原子替换 |
 | `natdetect/` | STUN NAT 类型探测（RFC 3489 简化版）：候选池顺序故障转移（`config.STUNServerCandidates`）、共享 socket 两步对比判定（每次新建 socket 会把 Full Cone 误判为 Symmetric）、全不可达不武断判 UDPBlocked、原始错误只落日志不上屏；DNS 解析受 ctx 管辖。给用户提供组网建议 |
+| `diagnose/` | 联机诊断机制（`docs/DIAGNOSTICS_DESIGN.md`）：三层只读检查编排器（适配器/路由选路/防火墙/冲突软件/服务可达/隧道/双向观测）、SKIP 一等公民、结论模板禁"一切正常"、`validateItems` 文案句式防线（FAIL 必带解决方法、advisory WARN 必带消解语）、报告 IP 掩码两段脱敏、`FixAction` 一键修复白名单（仅 reconnect/rebuild-firewall，确认后经 `webui.ExecuteFix` 走既有通道并自动复检）。外部查询全部经 Deps 注入（测试离线可跑） |
 | `updater/` | 热更新：版本比较、manifest ed25519 验签（公钥内置时强制）、zip 下载（强制 SHA256、大小上限）、解压（ZipSlip/保留名/ADS 防护、目标目录先清理且拒绝符号链接） |
 | `releasebuild/` | 嵌入 `netbird-release.json`（MSI URL/SHA256/ProductCode/证书指纹）；`helperSHA256Override` 经 ldflags 注入 |
 | `n2n/` | 经典模式 edge.exe 进程编排：Wait goroutine 只等待自己启动的进程实例（代际计数防 Stop/Start 交替双回调）、stderr 采集带锁（Builder 非并发安全）、自动重启冷却期做代际检查（不用旧配置劫持新进程） |
 | `tap/` `nic/` | TAP 适配器安装/命名/等待；网卡查询 |
 | `config/` | 客户端配置（config.yaml）与内置常量（`app_config.go`） |
 | `observability/` | 日志脱敏（房间码/setup key/令牌/IP/`-k` argv/32hex 密钥模式；`RedactingHandler` 已接入默认 slog） |
-| `logger/` `diagnostics/` `security/` `platform/` `poll/` `syspath/` | 日志（写盘点统一强制 `observability.Redact`）、依赖检查、经典模式配置加密（AES-GCM v2）、平台依赖（PowerShell 一律环境变量传参+System32 绝对路径）、轮询工具、System32 系统程序路径共享 helper |
+| `logger/` `diagnostics/` `security/` `platform/` `poll/` `syspath/` | 日志（写盘点统一强制 `observability.Redact`）、依赖检查、经典模式配置加密（AES-GCM v2）、平台依赖（PowerShell 一律环境变量传参+System32 绝对路径；含诊断用只读查询积木 `FindBestRoute`/`Get-NetFirewallRule` 等 ConvertTo-Json 通道）、轮询工具、System32 系统程序路径共享 helper |
 
 ## 5. 构建与测试
 
@@ -353,6 +354,7 @@ Wintun MIT、Go/npm 依赖各自许可证）。详见 NOTICE、TRADEMARK.md、TH
 | `docs/CODE_REVIEW_*.md` | 分支代码评审报告（按评审日期与分支命名） |
 | `docs/AUDIT_REPORT_2026-11-12.md` | 全项目代码审计报告（含同日完成的修复记录与升级须知） |
 | `docs/AUDIT_REPORT_2026-11-24.md` | 全项目代码审计报告·第二轮（守护进程一体化专项 + rooms 测试/race 首次真实运行 + B-1 桥接实证；修复项含 NAT 检测重构与 V-1 race 修复） |
+| `docs/DIAGNOSTICS_DESIGN.md` | 联机诊断机制设计方案（分层检查规范 + 双向验证会话协议；一键诊断的实现依据，实施分期 P1/P2/P3） |
 | `internal/netbird/rpc/README.md` | daemon.proto 生成代码说明 |
 | `THIRD_PARTY_LICENSES/` | 第三方组件许可证 |
 

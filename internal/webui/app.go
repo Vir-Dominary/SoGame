@@ -37,11 +37,14 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"sogame/internal/config"
+	"sogame/internal/diagnose"
 	"sogame/internal/logger"
 	"sogame/internal/n2n"
 	"sogame/internal/natdetect"
+	"sogame/internal/nic"
 	"sogame/internal/platform"
 	"sogame/internal/syspath"
+	"sogame/internal/tap"
 	"sogame/internal/updater"
 )
 
@@ -798,6 +801,152 @@ func (a *App) GetNATResult() *natdetect.NATResult {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.natResult
+}
+
+// PingResult 是 PingHost 的结果快照（前端就地渲染）。
+type PingResult struct {
+	Host      string `json:"host"`
+	Reachable bool   `json:"reachable"`
+	RTTMs     int    `json:"rttMs"`
+	Error     string `json:"error,omitempty"`
+}
+
+// PingHost 对目标 IPv4 发送一次 ICMP echo（约 2s 超时），用于房间内
+// 主机连通性自检：极速模式 ping 成员虚拟 IP（NetBird 100.x），经典模式
+// ping 对端 TAP IP（10.10.10.x）。阻塞最长约 2s，由 Wails 调用 goroutine
+// 承担；不持锁、不影响会话状态。
+func (a *App) PingHost(host string) PingResult {
+	host = strings.TrimSpace(host)
+	result := PingResult{Host: host}
+	rtt, err := platform.PingHost(host, 2*time.Second)
+	if err != nil {
+		switch {
+		case errors.Is(err, platform.ErrPingTimeout):
+			result.Error = "超时"
+		case errors.Is(err, platform.ErrInvalidPingTarget):
+			result.Error = "请输入有效的 IPv4 地址"
+		default:
+			result.Error = "探测失败，请稍后重试"
+			logger.Warnf("ping %q failed: %v", host, err)
+		}
+		return result
+	}
+	result.Reachable = true
+	result.RTTMs = int(rtt.Milliseconds())
+	return result
+}
+
+// ============================================================================
+// 联机诊断（docs/DIAGNOSTICS_DESIGN.md）
+// ============================================================================
+
+// RunDiagnostics 执行一轮联机诊断（三层检查 + 双向观测），逐项经
+// "diagProgress" 事件流式上报，返回完整报告（含脱敏的可复制文本）。
+// targetIPs 是诊断目标（极速模式 = 房间成员虚拟 IP；经典模式 = 对端
+// TAP IP，可空）；诊断只读，不修改任何系统状态。
+func (a *App) RunDiagnostics(targetIPs []string) diagnose.Report {
+	a.mu.Lock()
+	cfg := *a.cfg
+	express := a.express
+	wailsCtx := a.ctx
+	a.mu.Unlock()
+
+	mode := cfg.Mode
+	if mode == "" {
+		mode = "classic"
+	}
+	deps := diagnose.Deps{
+		Mode:           mode,
+		PeerIPs:        targetIPs,
+		Supernode:      cfg.Supernode,
+		RoomAPIBaseURL: cfg.RoomAPIURL,
+		STUNCandidates: config.STUNServerCandidates,
+		AppVersion:     config.AppVersion,
+		KnownAdapter: func() (tap.KnownAdapter, bool) {
+			known, err := tap.LoadKnownAdapter()
+			if err != nil || known == nil {
+				return tap.KnownAdapter{}, false
+			}
+			return *known, true
+		},
+		NicList:         nic.List,
+		AdapterIPv4Info: nic.IPv4InfoByLuid,
+	}
+	if deps.Supernode == "" {
+		deps.Supernode = config.DefaultSupernode
+	}
+	if deps.RoomAPIBaseURL == "" {
+		deps.RoomAPIBaseURL = config.DefaultRoomAPIURL
+	}
+	if express != nil {
+		deps.NetbirdStatus = express.DaemonSnapshot
+		deps.KeepaliveReceipts = express.KeepaliveReceipts
+	}
+
+	// 诊断总预算 25s（单项超时由各检查自控）；进度事件驱动前端流式渲染。
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	return diagnose.Run(ctx, &deps, func(item diagnose.CheckItem) {
+		if wailsCtx != nil {
+			runtime.EventsEmit(wailsCtx, "diagProgress", item)
+		}
+	})
+}
+
+// ExecuteFix 执行白名单内的一键修复（docs §8.5：仅 SoGame 自有资源的
+// 幂等操作；确认弹窗由前端呈现）。修复完成后前端应重新诊断复检。
+func (a *App) ExecuteFix(action string) (string, error) {
+	switch action {
+	case diagnose.FixActionReconnect:
+		a.mu.Lock()
+		cfg := *a.cfg
+		express := a.express
+		a.mu.Unlock()
+		if express != nil {
+			go express.Reconnect()
+			return "已发起重新连接，稍后将自动复检", nil
+		}
+		supernode := cfg.Supernode
+		if supernode == "" {
+			supernode = config.DefaultSupernode
+		}
+		go func() {
+			if err := a.Connect(cfg.Community, cfg.IP, cfg.Key, supernode); err != nil {
+				logger.Warnf("diagnose fix reconnect failed: %v", err)
+			}
+		}()
+		return "已发起重新连接，稍后将自动复检", nil
+	case diagnose.FixActionRebuildFirewall:
+		name, err := locateTAPAdapterName()
+		if err != nil {
+			return "", fmt.Errorf("未找到虚拟网卡，无法重建规则：%w", err)
+		}
+		_ = platform.RemoveFirewallRule()
+		if err := platform.AddFirewallRule(name); err != nil {
+			return "", fmt.Errorf("重建防火墙规则失败：%w", err)
+		}
+		logger.Infof("diagnose fix: firewall rule rebuilt for %q", name)
+		return "防火墙规则已重建", nil
+	default:
+		return "", fmt.Errorf("未知修复动作：%s", action)
+	}
+}
+
+// locateTAPAdapterName 定位 TAP 网卡名（先持久化记录，后按描述特征兜底）。
+func locateTAPAdapterName() (string, error) {
+	if known, err := tap.LoadKnownAdapter(); err == nil && known != nil && known.FriendlyName != "" {
+		return known.FriendlyName, nil
+	}
+	list, err := nic.List()
+	if err != nil {
+		return "", err
+	}
+	for _, info := range list {
+		if strings.Contains(strings.ToLower(info.Description), "tap-windows") {
+			return info.FriendlyName, nil
+		}
+	}
+	return "", errors.New("未找到 TAP-Windows 适配器")
 }
 
 func (a *App) GetLogContent() string {

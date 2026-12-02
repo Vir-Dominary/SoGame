@@ -3,6 +3,7 @@
 import {updater} from '../models';
 import {natdetect} from '../models';
 import {app} from '../models';
+import {diagnose} from '../models';
 
 export function CheckUpdate():Promise<updater.UpdateInfo>;
 
@@ -13,6 +14,8 @@ export function ConnectWithInvite(arg1:string):Promise<void>;
 export function DetectNATType():Promise<natdetect.NATResult>;
 
 export function Disconnect():Promise<void>;
+
+export function ExecuteFix(arg1:string):Promise<string>;
 
 export function ExpressCreateRoom(arg1:string):Promise<app.ExpressState>;
 
@@ -59,6 +62,10 @@ export function IsNetworkAdapterReady():Promise<boolean>;
 export function OpenLogs():Promise<void>;
 
 export function PerformUpdate(arg1:string,arg2:string):Promise<void>;
+
+export function PingHost(arg1:string):Promise<app.PingResult>;
+
+export function RunDiagnostics(arg1:Array<string>):Promise<diagnose.Report>;
 
 export function SaveExpressSettings(arg1:string,arg2:string):Promise<void>;
 

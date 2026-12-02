@@ -77,7 +77,7 @@ func TestKeepaliveProbesRoomPeers(t *testing.T) {
 	}}
 
 	// 首轮：立即探测（last 为零值）。
-	service.maybeKeepaliveRoomPeers(view)
+	service.maybeKeepaliveRoomPeers(view, "100.66.205.18/16")
 	select {
 	case ips := <-probing:
 		if len(ips) != 2 || ips[0] != "100.66.41.22" || ips[1] != "100.66.57.156" {
@@ -90,7 +90,7 @@ func TestKeepaliveProbesRoomPeers(t *testing.T) {
 
 	// 间隔内（+30s）：不得重复探测。
 	clock = clock.Add(30 * time.Second)
-	service.maybeKeepaliveRoomPeers(view)
+	service.maybeKeepaliveRoomPeers(view, "100.66.205.18/16")
 	select {
 	case ips := <-probing:
 		t.Fatalf("probe must be throttled within interval, got %v", ips)
@@ -99,7 +99,7 @@ func TestKeepaliveProbesRoomPeers(t *testing.T) {
 
 	// 超期（+60s）：再次探测。
 	clock = clock.Add(peerKeepaliveInterval)
-	service.maybeKeepaliveRoomPeers(view)
+	service.maybeKeepaliveRoomPeers(view, "100.66.205.18/16")
 	select {
 	case <-probing:
 	case <-time.After(2 * time.Second):
@@ -117,8 +117,54 @@ func TestKeepaliveSkipsWhenNoPeers(t *testing.T) {
 	defer restore()
 
 	service := newKeepaliveService(time.Now)
-	service.maybeKeepaliveRoomPeers(RoomViewSnapshot{})
+	service.maybeKeepaliveRoomPeers(RoomViewSnapshot{}, "")
 	time.Sleep(50 * time.Millisecond)
+}
+
+// TestKeepaliveReceiverRecordsReceipts（诊断 V4 数据源回归）：
+// 接收器绑定回环 IP 后，来自对端 IP 的探测包必须被记录到
+// KeepaliveReceipts（count/lastSeen）。
+func TestKeepaliveReceiverRecordsReceipts(t *testing.T) {
+	service := newKeepaliveService(time.Now)
+	service.ensureKeepaliveReceiver("127.0.0.1")
+	defer service.closeKeepaliveReceiver()
+
+	// 接收器惰性启动，等绑定生效。
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if service.KeepaliveReceipts() != nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if service.KeepaliveReceipts() == nil {
+		t.Skip("receiver not bound in this environment")
+	}
+
+	// 经系统 discard 语义发送一个探测包（端口 9 = receiver 监听口）。
+	if err := probeDirect("127.0.0.1", "9"); err != nil {
+		t.Fatalf("send probe: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		receipts := service.KeepaliveReceipts()
+		if receipts["127.0.0.1"].Count >= 1 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("receipt was not recorded")
+}
+
+// probeDirect 向 ip:port 直发一个单字节 UDP 包（不经包级探测函数替身）。
+func probeDirect(ip, port string) error {
+	conn, err := net.DialTimeout("udp", net.JoinHostPort(ip, port), time.Second)
+	if err != nil {
+		return err
+	}
+	_, err = conn.Write([]byte{0})
+	conn.Close()
+	return err
 }
 
 // TestKeepaliveProbeReachesPeer：探测真实路径验证——UDP 包可送达

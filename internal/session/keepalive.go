@@ -76,9 +76,14 @@ var keepaliveProbing atomic.Bool
 // maybeKeepaliveRoomPeers 由 View 轮询驱动：距上次探测超过周期阈值时，
 // 对房间其他成员（排除本机）异步发一轮探测。View 是高频只读路径，
 // 探测绝不阻塞它——网络动作全部在后台 goroutine 中执行。
-func (s *Service) maybeKeepaliveRoomPeers(view RoomViewSnapshot) {
+// localIP 是本机虚拟 IP（可能为空）：顺带确保接收器运行（诊断 V4 证据，
+// 绑定失败静默冷却重试，绝不影响探测主路径）。
+func (s *Service) maybeKeepaliveRoomPeers(view RoomViewSnapshot, localIP string) {
 	if len(view.Peers) == 0 {
 		return
+	}
+	if ip := ipHost(localIP); ip != "" {
+		s.ensureKeepaliveReceiver(ip)
 	}
 	s.mu.Lock()
 	last := s.lastPeerKeepalive

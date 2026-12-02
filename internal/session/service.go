@@ -144,6 +144,9 @@ type Service struct {
 	// lastPeerKeepalive 上次成员 keepalive 探测时刻(见 keepalive.go):
 	// lazy connection 下房间隧道只能靠探测流量触发并保活。
 	lastPeerKeepalive time.Time
+	// keepaliveReceiver 记录对端探测包的到达(见 keepalive_receive.go):
+	// 诊断 V 组"对端→本机"方向的应用层证据。
+	keepaliveReceiver *keepaliveReceiver
 	// closed 标记实例已关闭(Close 已调用):不再启动新的心跳/修复,
 	// 进行中的 goroutine 自行结束后实例可被 GC。
 	closed bool
@@ -351,7 +354,7 @@ func (s *Service) View(ctx context.Context) (RoomViewSnapshot, error) {
 
 		// lazy connection 语义下房间隧道只能靠探测流量触发并保活
 		//（见 keepalive.go 头注释）；View 是高频路径，内部自带节流。
-		s.maybeKeepaliveRoomPeers(view)
+		s.maybeKeepaliveRoomPeers(view, status.LocalNetBirdIP)
 	}
 	return view, nil
 }
@@ -536,6 +539,12 @@ func (s *Service) ForceLeave(ctx context.Context) (Snapshot, error) {
 }
 
 func (s *Service) State() Snapshot { return s.machine.Snapshot() }
+
+// DaemonSnapshot 返回 NetBird daemon 的状态快照（诊断机制的数据源：
+// docs/DIAGNOSTICS_DESIGN.md A1'/S3/T/V 组）。
+func (s *Service) DaemonSnapshot(ctx context.Context) (clientnetbird.Snapshot, error) {
+	return s.netbird.Status(ctx)
+}
 
 func (s *Service) Create(ctx context.Context, hostname string) (Snapshot, error) {
 	intent, err := roomapi.NewCreateIntent()
@@ -1009,6 +1018,7 @@ func (s *Service) Close() {
 	s.closed = true
 	s.mu.Unlock()
 	s.stopOwnerHeartbeat()
+	s.closeKeepaliveReceiver()
 }
 
 // profileAlreadyGone 判断错误是否表示"远端/守护进程中的 profile 已不存在"。

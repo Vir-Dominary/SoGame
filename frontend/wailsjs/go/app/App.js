@@ -22,6 +22,10 @@ export function Disconnect() {
   return window['go']['app']['App']['Disconnect']();
 }
 
+export function ExecuteFix(arg1) {
+  return window['go']['app']['App']['ExecuteFix'](arg1);
+}
+
 export function ExpressCreateRoom(arg1) {
   return window['go']['app']['App']['ExpressCreateRoom'](arg1);
 }
@@ -112,6 +116,14 @@ export function OpenLogs() {
 
 export function PerformUpdate(arg1, arg2) {
   return window['go']['app']['App']['PerformUpdate'](arg1, arg2);
+}
+
+export function PingHost(arg1) {
+  return window['go']['app']['App']['PingHost'](arg1);
+}
+
+export function RunDiagnostics(arg1) {
+  return window['go']['app']['App']['RunDiagnostics'](arg1);
 }
 
 export function SaveExpressSettings(arg1, arg2) {

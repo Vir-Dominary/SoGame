@@ -304,6 +304,28 @@ func (c *ExpressController) LeaveRoom() ExpressState {
 	})
 }
 
+// DaemonSnapshot 返回 daemon 状态快照（诊断数据源；会话未就绪时返回错误）。
+func (c *ExpressController) DaemonSnapshot(ctx context.Context) (clientnetbird.Snapshot, error) {
+	c.mu.Lock()
+	rooms := c.rooms
+	c.mu.Unlock()
+	if rooms == nil {
+		return clientnetbird.Snapshot{}, errors.New("房间会话不可用")
+	}
+	return rooms.DaemonSnapshot(ctx)
+}
+
+// KeepaliveReceipts 返回对端探测收讫记录（诊断 V4 数据源；会话未就绪时为空）。
+func (c *ExpressController) KeepaliveReceipts() map[string]session.KeepaliveReceipt {
+	c.mu.Lock()
+	rooms := c.rooms
+	c.mu.Unlock()
+	if rooms == nil {
+		return nil
+	}
+	return rooms.KeepaliveReceipts()
+}
+
 // RevealRoomCode 返回完整的房间码（供用户分享给朋友）。
 // 房间命令进行中或当前不在房间时静默返回空码：房间码由命令完成后的
 // 轮询刷新自动补充,避免把"创建/加入进行中"误报为用户可见的错误。

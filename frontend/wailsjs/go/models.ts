@@ -234,6 +234,91 @@ export namespace app {
 	        this.latency = source["latency"];
 	    }
 	}
+	export class PingResult {
+	    host: string;
+	    reachable: boolean;
+	    rttMs: number;
+	    error?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new PingResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.host = source["host"];
+	        this.reachable = source["reachable"];
+	        this.rttMs = source["rttMs"];
+	        this.error = source["error"];
+	    }
+	}
+
+}
+
+export namespace diagnose {
+	
+	export class CheckItem {
+	    id: string;
+	    title: string;
+	    verdict: string;
+	    impact: string;
+	    detail: string;
+	    evidence?: string;
+	    fixSuggestion?: string;
+	    fixAction?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new CheckItem(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.title = source["title"];
+	        this.verdict = source["verdict"];
+	        this.impact = source["impact"];
+	        this.detail = source["detail"];
+	        this.evidence = source["evidence"];
+	        this.fixSuggestion = source["fixSuggestion"];
+	        this.fixAction = source["fixAction"];
+	    }
+	}
+	export class Report {
+	    Items: CheckItem[];
+	    Summary: string;
+	    Meta: string;
+	    Text: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Report(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.Items = this.convertValues(source["Items"], CheckItem);
+	        this.Summary = source["Summary"];
+	        this.Meta = source["Meta"];
+	        this.Text = source["Text"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 
 }
 

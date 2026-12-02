@@ -44,6 +44,9 @@ import {
   CheckUpdate,
   PerformUpdate,
   DetectNATType,
+  PingHost,
+  RunDiagnostics,
+  ExecuteFix,
 } from '../wailsjs/go/app/App'
 import { BrowserOpenURL, ClipboardSetText, EventsOn } from '../wailsjs/runtime/runtime'
 
@@ -102,6 +105,10 @@ function App() {
   const [natResult, setNatResult] = useState(null)
   const [natDetecting, setNatDetecting] = useState(false)
   const [loadingAction, setLoadingAction] = useState(null)
+  // ping 工具：key 为目标 IP（已剥 CIDR），value 为 {loading} / {rttMs} / {fail}
+  const [pingResults, setPingResults] = useState({})
+  // 经典模式 ping 工具的输入框（n2n 无成员名单，需手动输入对方虚拟 IP）
+  const [classicPingIp, setClassicPingIp] = useState('')
   const pollRef = useRef(null)
   const timerRef = useRef(null)
   const latencyRef = useRef(null)
@@ -267,6 +274,129 @@ function App() {
     }
   }, [appMode])
 
+  // 房间内主机 ping（两模式共用）：极速模式 ping 成员虚拟 IP，
+  // 经典模式 ping 手动输入的对端 TAP IP。目标 IP 容忍 CIDR 后缀。
+  const handlePingHost = async (rawIp) => {
+    const key = String(rawIp || '').split('/')[0].trim()
+    if (!key) return
+    setPingResults(p => ({ ...p, [key]: { loading: true } }))
+    try {
+      const r = await PingHost(key)
+      setPingResults(p => ({ ...p, [key]: r.reachable ? { rttMs: r.rttMs } : { fail: r.error || '不可达' } }))
+    } catch (e) {
+      setPingResults(p => ({ ...p, [key]: { fail: String(e) } }))
+    }
+  }
+
+  const pingResultClass = (rttMs) => rttMs < 50 ? 'fast' : rttMs < 150 ? 'medium' : 'slow'
+
+  // ========== 联机诊断（docs/DIAGNOSTICS_DESIGN.md） ==========
+  const [diagOpen, setDiagOpen] = useState(false)
+  const [diagRunning, setDiagRunning] = useState(false)
+  const [diagItems, setDiagItems] = useState([])
+  const [diagSummary, setDiagSummary] = useState('')
+  const [diagMeta, setDiagMeta] = useState('')
+  const [diagText, setDiagText] = useState('')
+  const [diagCopied, setDiagCopied] = useState(false)
+  const [diagFixing, setDiagFixing] = useState(false)
+  const [diagAutoShown, setDiagAutoShown] = useState(false)
+  // 连接失败 2 次自动触发诊断（2026-12-02 拍板；成功即清零）。
+  const connectFailuresRef = useRef(0)
+
+  // 诊断进度事件：逐项流式追加（App 挂载时订阅一次）。
+  useEffect(() => {
+    const unsubscribe = EventsOn('diagProgress', (item) => {
+      if (item && item.id) setDiagItems(prev => {
+        const index = prev.findIndex(x => x.id === item.id)
+        if (index >= 0) { const next = [...prev]; next[index] = item; return next }
+        return [...prev, item]
+      })
+    })
+    return () => { if (unsubscribe) unsubscribe() }
+  }, [])
+
+  // diagTargetIPs 依据当前模式组装诊断目标：
+  // 极速 = 房间成员虚拟 IP；经典 = ping 工具输入框里的对端 IP（可空）。
+  const diagTargetIPs = () => {
+    if (appMode === 'express') {
+      return (expressState && expressState.peers || []).map(p => String(p.netbirdIp || '').split('/')[0]).filter(Boolean)
+    }
+    const ip = (classicPingIp || '').split('/')[0].trim()
+    return ip ? [ip] : []
+  }
+
+  const runDiagnostics = async () => {
+    if (diagRunning) return
+    setDiagRunning(true)
+    setDiagOpen(true)
+    setDiagItems([])
+    setDiagSummary('')
+    setDiagText('')
+    try {
+      const report = await RunDiagnostics(diagTargetIPs())
+      setDiagItems(report.items || [])
+      setDiagSummary(report.summary || '')
+      setDiagMeta(report.meta || '')
+      setDiagText(report.text || '')
+    } catch (e) {
+      setDiagSummary('诊断执行失败：' + String(e))
+    } finally {
+      setDiagRunning(false)
+    }
+  }
+
+  // 失败 2 次自动触发（每轮会话只自动弹一次，避免打扰）。
+  const noteConnectFailure = () => {
+    connectFailuresRef.current += 1
+    if (connectFailuresRef.current >= 2 && !diagAutoShown) {
+      setDiagAutoShown(true)
+      runDiagnostics()
+    }
+  }
+  const noteConnectSuccess = () => { connectFailuresRef.current = 0 }
+
+  const handleDiagFix = async (item) => {
+    if (!item || !item.fixAction || diagFixing) return
+    const labels = { 'reconnect': '重新执行连接流程', 'rebuild-firewall': '重建防火墙规则' }
+    // 确认弹窗：一键修复永远伴随用户确认（docs §8.5）。
+    if (!window.confirm(`即将执行：${labels[item.fixAction] || item.fixAction}。是否继续？`)) return
+    setDiagFixing(true)
+    try {
+      await ExecuteFix(item.fixAction)
+      // 修复后自动复检（闭环：修复 → 复检 → 展示效果）。
+      await runDiagnostics()
+    } catch (e) {
+      window.alert('修复失败：' + String(e))
+    } finally {
+      setDiagFixing(false)
+    }
+  }
+
+  const handleDiagCopy = async () => {
+    try {
+      await ClipboardSetText(diagText)
+      setDiagCopied(true)
+      setTimeout(() => setDiagCopied(false), 2000)
+    } catch (e) { console.error('copy diag report failed:', e) }
+  }
+
+  const diagVerdictSymbol = (verdict) => {
+    switch (verdict) {
+      case 'PASS': return '✓'
+      case 'WARN': return '!'
+      case 'FAIL': return '✕'
+      default: return '○'
+    }
+  }
+  const diagVerdictClass = (verdict) => {
+    switch (verdict) {
+      case 'PASS': return 'pass'
+      case 'WARN': return 'warn'
+      case 'FAIL': return 'fail'
+      default: return 'skip'
+    }
+  }
+
   // 极速模式：定时刷新状态
   useEffect(() => {
     if (appMode !== 'express') {
@@ -296,8 +426,10 @@ function App() {
       setExpressState(state)
       setExpressBusy(false)
       setExpressInRoom(isExpressInRoom(state && state.state))
+      noteConnectSuccess()
     } catch (e) {
       setErrorMsg(String(e))
+      noteConnectFailure()
     } finally {
       setLoadingAction(null)
     }
@@ -318,8 +450,10 @@ function App() {
       setExpressState(state)
       setExpressBusy(false)
       setExpressInRoom(isExpressInRoom(state && state.state))
+      noteConnectSuccess()
     } catch (e) {
       setErrorMsg(String(e))
+      noteConnectFailure()
     } finally {
       setLoadingAction(null)
     }
@@ -469,9 +603,11 @@ function App() {
       try {
         await ConnectWithInvite(code)
         startPolling()
+        noteConnectSuccess()
       } catch (e) {
         setStatus('failed')
         setErrorMsg(String(e))
+        noteConnectFailure()
       }
     } else {
       // 极速模式
@@ -710,12 +846,28 @@ function App() {
                 <div className="express-peers-header"><span>房间成员</span><span className="express-peers-count">{(expressState.peers || []).length + 1} 人</span></div>
                 {(expressState.peers || []).length > 0 ? (
                   <div className="express-peers-list">
-                    {(expressState.peers || []).map((peer,i) => (<div key={peer.id||i} className="express-peer-item"><span className={`express-peer-dot ${peer.connected?'connected':'disconnected'}`}/><span className="express-peer-name">{peer.name||'未知'}</span><span className="express-peer-ip">{peer.netbirdIp||''}</span>{peer.connected && peer.path==='p2p' && <span className="express-peer-path">直连</span>}{peer.connected && peer.path==='relay' && <span className="express-peer-path">中继</span>}</div>))}
+                    {(expressState.peers || []).map((peer,i) => {
+                      const peerIp = (peer.netbirdIp || '').split('/')[0]
+                      const ping = pingResults[peerIp]
+                      return (<div key={peer.id||i} className="express-peer-item">
+                        <span className={`express-peer-dot ${peer.connected?'connected':'disconnected'}`}/>
+                        <span className="express-peer-name">{peer.name||'未知'}</span>
+                        <span className="express-peer-ip">{peer.netbirdIp||''}</span>
+                        {peer.connected && peer.path==='p2p' && <span className="express-peer-path">直连</span>}
+                        {peer.connected && peer.path==='relay' && <span className="express-peer-path">中继</span>}
+                        {peerIp && (<>
+                          <button className="peer-ping-btn" onClick={() => handlePingHost(peerIp)} disabled={ping?.loading}>{ping?.loading ? '…' : 'Ping'}</button>
+                          {ping?.rttMs !== undefined && <span className={`node-latency ${pingResultClass(ping.rttMs)}`}>{ping.rttMs}ms</span>}
+                          {ping?.fail && <span className="node-latency unavailable">{ping.fail}</span>}
+                        </>)}
+                      </div>)
+                    })}
                   </div>
                 ) : (<div className="express-peers-empty">等待其他成员加入…</div>)}
               </div>
               {expressRoomCodeRevealed && (<div className="code-result"><div className="code-label">房间码</div><div className="code-box"><span className="code-text">{expressRoomCodeRevealed}</span><button className="copy-btn" onClick={handleExpressCopyCode}>{expressCopied?'已复制':'复制'}</button></div></div>)}
               <div className="express-actions">
+                <button className="express-leave-btn" onClick={runDiagnostics} disabled={diagRunning}>诊断</button>
                 {(expressState && expressState.disconnected) ? (
                   <button className="express-leave-btn secondary" onClick={handleExpressResume} disabled={expressBusy || loadingAction === 'express-reconnect'}>{loadingAction === 'express-reconnect' ? '处理中...' : '重新连接'}</button>
                 ) : (
@@ -734,6 +886,23 @@ function App() {
               </button>
               <div className="status-block"><div className="status-indicator"><span className="status-dot" style={{background:st.color, boxShadow:`0 0 10px ${st.color}`}}/><span className="status-label" style={{color:st.color}}>{st.label}</span></div>{isConnected && elapsed && (<div className="elapsed">{elapsed}</div>)}</div>
               {isConnected && connDetails && (<div className="conn-info"><div className="conn-ip-row"><span className="conn-ip-label">本机 IP</span><div className="conn-ip-value-group"><span className="conn-ip-value">{connDetails.virtualIP}</span><button className="conn-copy-btn" onClick={handleCopyIP}>{ipCopied?'已复制':'复制'}</button></div></div><p className="conn-desc">您已成功接入局域网，可以开始游戏了</p></div>)}
+              {isConnected && (
+                <div className="ping-tool">
+                  <div className="ping-tool-header">Ping 房间内主机</div>
+                  <div className="ping-tool-row">
+                    <input type="text" value={classicPingIp} onChange={e => { setClassicPingIp(e.target.value.trim()); setErrorMsg('') }} placeholder="对方虚拟 IP，如 10.10.10.2" maxLength={15} />
+                    <button className="peer-ping-btn" onClick={() => handlePingHost(classicPingIp)} disabled={!classicPingIp.trim() || pingResults[classicPingIp]?.loading}>
+                      {pingResults[classicPingIp]?.loading ? '…' : 'Ping'}
+                    </button>
+                  </div>
+                  {pingResults[classicPingIp]?.rttMs !== undefined && (<div className={`ping-tool-result ${pingResultClass(pingResults[classicPingIp].rttMs)}`}>{classicPingIp} 可达 · {pingResults[classicPingIp].rttMs}ms</div>)}
+                  {pingResults[classicPingIp]?.fail && (<div className="ping-tool-result fail">{classicPingIp} {pingResults[classicPingIp].fail}</div>)}
+                  <p className="ping-tool-hint">经典模式没有房间成员名单：向房友询问其虚拟 IP（游戏内通常可见），在此检测连通性与延迟</p>
+                  <div className="ping-tool-actions">
+                    <button className="peer-ping-btn diag-launch-btn" onClick={runDiagnostics} disabled={diagRunning}>{diagRunning ? '诊断中…' : '一键诊断'}</button>
+                  </div>
+                </div>
+              )}
             </>
           )}
 
@@ -976,6 +1145,53 @@ function App() {
                   <button className="modal-btn primary" onClick={() => { BrowserOpenURL(aboutInfo.sponsorURL) }}>赞助支持</button>
                 </div>
               </div>
+            </div>
+          </div>
+        )}
+
+        {/* ========== 联机诊断面板（docs/DIAGNOSTICS_DESIGN.md：四态符号 + 一键修复 + 复制报告） ========== */}
+        {diagOpen && (
+          <div className="modal-overlay" onClick={() => { if (!diagRunning) setDiagOpen(false) }}>
+            <div className="modal-dialog diag-dialog" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <span className="modal-title">联机诊断{diagRunning ? '（检测中…）' : ''}</span>
+                <button className="modal-close" onClick={() => { if (!diagRunning) setDiagOpen(false) }}>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+              </div>
+              <div className="modal-body diag-body">
+                {diagMeta && <div className="diag-meta">{diagMeta}</div>}
+                {diagItems.length === 0 && (<div className="diag-empty">{diagRunning ? '正在检查，请稍候…' : '暂无结果'}</div>)}
+                {diagItems.map(item => (
+                  <div key={item.id} className={`diag-item verdict-${diagVerdictClass(item.verdict)}`}>
+                    <div className="diag-item-head">
+                      <span className={`diag-symbol ${diagVerdictClass(item.verdict)}`}>{diagVerdictSymbol(item.verdict)}</span>
+                      <span className="diag-title">{item.title}</span>
+                      {item.fixAction && item.verdict !== 'PASS' && (
+                        <button className="diag-fix-btn" onClick={() => handleDiagFix(item)} disabled={diagFixing}>
+                          {diagFixing ? '修复中…' : '一键修复'}
+                        </button>
+                      )}
+                    </div>
+                    <div className="diag-detail">{item.detail}</div>
+                    {item.evidence && <div className="diag-evidence">{item.evidence}</div>}
+                    {item.fixSuggestion && item.verdict !== 'PASS' && <div className="diag-fix">{item.fixSuggestion}</div>}
+                  </div>
+                ))}
+                {!diagRunning && diagItems.length > 0 && (
+                  <div className="diag-summary">
+                    <span className="diag-summary-label">结论</span>
+                    {diagSummary}
+                  </div>
+                )}
+              </div>
+              {!diagRunning && (
+                <div className="modal-actions diag-actions">
+                  <button className="modal-btn" onClick={() => setDiagOpen(false)}>关闭</button>
+                  <button className="modal-btn" onClick={runDiagnostics}>重新诊断</button>
+                  <button className="modal-btn primary" onClick={handleDiagCopy} disabled={!diagText}>{diagCopied ? '已复制' : '复制报告'}</button>
+                </div>
+              )}
             </div>
           </div>
         )}

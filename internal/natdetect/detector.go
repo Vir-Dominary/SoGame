@@ -138,3 +138,20 @@ func DetectWithTimeout(stunServers []string, timeout time.Duration) NATResult {
 	defer cancel()
 	return Detect(ctx, stunServers)
 }
+
+// ProbeReachability 按顺序探测候选池并返回首台可达的服务器（诊断 S4 的
+// 数据源：STUN 可达性只关心"打洞能力是否存在"，不需要完整的两步对比）。
+// 返回值：可达时 server 为命中的候选地址；全部不可达时 reachable=false，
+// allErr 汇总各候选错误（诊断据此给出 WARN 与细节日志）。
+func ProbeReachability(ctx context.Context, stunServers []string) (server string, reachable bool, allErr error) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		return "", false, fmt.Errorf("listen udp: %w", err)
+	}
+	defer conn.Close()
+	_, _, hit, probeErr := probeFirst(ctx, conn, stunServers)
+	if hit != "" {
+		return hit, true, nil
+	}
+	return "", false, probeErr
+}

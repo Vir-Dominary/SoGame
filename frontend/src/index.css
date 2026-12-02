@@ -764,6 +764,94 @@ body {
   border-bottom: none;
 }
 
+/* 房间内主机 ping 按钮（极速成员列表行内 / 经典 ping 工具） */
+.peer-ping-btn {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  outline: none;
+  color: var(--text-secondary);
+  font-size: 11px;
+  padding: 2px 10px;
+  cursor: pointer;
+  transition: all 0.15s;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.peer-ping-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.peer-ping-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* 经典模式 ping 工具（无成员名单，手动输入对方虚拟 IP） */
+.ping-tool {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 10px 14px;
+  width: 100%;
+  border-top: 1px solid var(--surface);
+}
+
+.ping-tool-header {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.ping-tool-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  justify-content: center;
+}
+
+.ping-tool-row input {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  outline: none;
+  color: var(--text);
+  font-size: 12px;
+  font-family: 'Consolas', monospace;
+  padding: 6px 10px;
+  width: 180px;
+}
+
+.ping-tool-row input:focus {
+  border-color: var(--accent);
+}
+
+.ping-tool .peer-ping-btn {
+  margin-left: 0;
+  padding: 6px 14px;
+}
+
+.ping-tool-result {
+  font-size: 12px;
+  font-family: 'Consolas', monospace;
+}
+
+.ping-tool-result.fast { color: var(--accent); }
+.ping-tool-result.medium { color: #d9a945; }
+.ping-tool-result.slow { color: var(--danger, #d95445); }
+.ping-tool-result.fail { color: var(--danger, #d95445); }
+
+.ping-tool-hint {
+  font-size: 10px;
+  color: var(--text-weak);
+  text-align: center;
+  line-height: 1.4;
+}
+
 .express-peer-dot {
   width: 8px;
   height: 8px;
@@ -1294,6 +1382,47 @@ body {
   background: var(--surface);
   border-radius: 8px;
 }
+
+/* ========== 联机诊断面板（四态：绿勾/黄圈/红差/灰圈） ========== */
+.diag-dialog { max-width: 560px; width: 92%; }
+
+.diag-body { max-height: 60vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+
+.diag-meta { font-size: 11px; color: var(--text-weak); padding-bottom: 4px; border-bottom: 1px solid var(--surface); }
+
+.diag-empty { font-size: 13px; color: var(--text-secondary); text-align: center; padding: 24px 0; }
+
+.diag-item { background: var(--surface); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; }
+
+.diag-item-head { display: flex; align-items: center; gap: 8px; }
+
+.diag-symbol { width: 20px; height: 20px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; flex-shrink: 0; }
+
+.diag-symbol.pass { color: #4caf78; border: 1.5px solid #4caf78; }
+.diag-symbol.warn { color: #d9a945; border: 1.5px solid #d9a945; }
+.diag-symbol.fail { color: var(--danger, #d95445); border: 1.5px solid var(--danger, #d95445); }
+.diag-symbol.skip { color: var(--text-weak); border: 1.5px solid var(--text-weak); }
+
+.diag-title { font-size: 13px; color: var(--text); flex: 1; }
+
+.diag-fix-btn { background: transparent; border: 1px solid var(--accent); border-radius: 4px; color: var(--accent); font-size: 11px; padding: 2px 10px; cursor: pointer; transition: all 0.15s; }
+.diag-fix-btn:hover:not(:disabled) { background: var(--accent); color: var(--bg, #fff); }
+.diag-fix-btn:disabled { opacity: 0.6; cursor: default; }
+
+.diag-detail { font-size: 12px; color: var(--text-secondary); line-height: 1.5; padding-left: 28px; }
+
+.diag-evidence { font-size: 11px; font-family: 'Consolas', monospace; color: var(--text-weak); padding-left: 28px; }
+
+.diag-fix { font-size: 12px; color: var(--text); line-height: 1.5; padding: 6px 8px 6px 28px; background: rgba(217, 169, 69, 0.08); border-left: 2px solid #d9a945; border-radius: 0 4px 4px 0; }
+.verdict-pass .diag-fix { background: rgba(76, 175, 120, 0.08); border-left-color: #4caf78; }
+
+.diag-summary { font-size: 12px; color: var(--text); line-height: 1.6; background: var(--surface); border-radius: 8px; padding: 10px 12px; border-top: 2px solid var(--accent); }
+.diag-summary-label { display: block; font-size: 11px; color: var(--accent); margin-bottom: 4px; }
+
+.diag-actions { justify-content: flex-end; }
+
+.ping-tool-actions { display: flex; justify-content: center; width: 100%; }
+.diag-launch-btn { margin-left: 0; padding: 6px 18px; }
 
 .update-progress-section {
   display: flex;
