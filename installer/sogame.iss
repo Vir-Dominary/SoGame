@@ -136,7 +136,9 @@ Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 procedure ReportNetBirdSetupResult();
 var
   ResultFile: string;
-  Content: string;
+  // LoadStringFromFile 的第二参数必须是 AnsiString（Inno 签名要求），
+  // 声明为 string 会在该行报 "Type mismatch"。
+  Content: AnsiString;
 begin
   ResultFile := ExpandConstant('{commonappdata}\SoGame\netbird-install.result');
   if not FileExists(ResultFile) then begin
