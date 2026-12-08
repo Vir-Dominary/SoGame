@@ -103,6 +103,8 @@
 
 **经典模式定位链**（三级匹配）：① `tap.KnownAdapter` 持久化记录（`NetCfgInstanceID`/`LUID`——适配器改名/重装不丢）→ ② `FriendlyName` 精确匹配 → ③ `Description` 含 `TAP-Windows` 模糊兜底。
 
+> **扩展预告**：A6（多 TAP 归属甄别）/A7（半成品实例）/A8（认领错位）三项与 A1 文案升级定义于 `docs/TAP_ADAPTER_RESILIENCE_DESIGN.md` §4，随该方案批次 5 落地。
+
 | # | 检查 | 数据来源 | ✅ 标准 | 判定规则 |
 |---|---|---|---|---|
 | A1 | 适配器存在 | 定位链 | 唯一定位到一块 | 记录命中 `PASS`；仅③兜底命中→`WARN`"适配器身份与上次记录不符（可能重装过）"，报告中更新记忆；找不到→`FAIL`"TAP 虚拟网卡未安装"（引导重新连接，连接流程会自动安装）；多块 TAP 且无记录→`WARN`"存在多块 TAP 适配器（可能残留其他软件的），已按记录定位" |
@@ -186,7 +188,7 @@
 
 ---
 
-## 7. 双向验证会话（L2，P2 期）
+## 7. 双向验证会话（L2，P2 期）——实施级规范
 
 ### 7.1 语义拆解
 
@@ -198,29 +200,132 @@
 A 端发起                          B 端（被动方）
 ────────                          ────────────
 POST /rooms/:code/diag-sessions
-  创建会话（TTL 90s，见 7.5）
+  创建会话（TTL 90s，见 §7.8）
         │
-        └──邀请经 B 的既有 5s 成员轮询下发（响应附 diag 字段）
+        └──邀请经 B 的既有 5s 成员轮询下发（响应附 diagInvite 字段）
                                   UI 提示条（非阻塞）：
                                   "「发起者昵称」发起了网络诊断（约 30 秒）
                                    [参与] [忽略]"（60s 无操作自动消失）
                                           │ 点击参与
                                           ▼
-窗口内双方每 2s 互发探测（burst ≤10 包/方向，64B，经 keepalive 通道）
+窗口内双方每 2s 互发探测（burst ≤10 包/方向，载荷见 §7.3，
+经 keepalive 接收器分流计数）
 双方各自记录收讫（按探测载荷序号计数）
 POST /rooms/:code/diag-sessions/:id/report
-  body: {sent, receivedFrom:[{peerId, count}]}（≤256B）
+  body: {sent, received:[{peerIp, count}]}（≤256B）
         │                              │
-        └──── A 汇总双方回执，补全 V2 格 ────┘
+        └──── A 拉取双方回执，补全 V2 格 ────┘
         ▼
-"你→对方：10/10 送达 · 对方→你：10/10 送达"
+"你→对方：8/10 送达 · 对方→你：10/10 送达"
 或 "你→对方：0/10 送达（对方确认未收到）——回程被拦截的实锤"
 ```
 
 - **同时性 = TTL 窗口覆盖，不是时钟同步**：A 自会话创建起持续发包至窗口结束（90s，每 2s 一发），B 任意时刻加入都落在 A 的发包覆盖期内；双方无需对表，最坏损失数秒样本；
 - **协调通道必须是 Room API，绝不走数据面**——数据面可疑恰是诊断前提，用虚拟网传协调消息会陷入"协调本身失败"的递归死锁。Room API 是双方唯一稳定可及的共享介质，且成员轮询已有现成下发便车。
 
-### 7.3 用户同意模型（不做静默远程指令）
+### 7.3 探测通道与载荷格式
+
+**复用 P1 的 keepalive 接收器**（`session/keepalive_receive.go`，已绑本机虚拟 IP 的 discard 端口 9 并验证收包）——L2 不新建监听，只做**载荷分流**：
+
+```text
+载荷布局（9 字节）：
+  [0:2]  magic "SG"（0x53 0x47）——与 1 字节 keepalive 探测（n==1）天然区分
+  [2]    type   0x01 = L2 会话探测
+  [3:7]  sessionTag——sessionId 的 SHA256 前 4 字节（防其他会话/他房间包误计）
+  [7:9]  counter——探测序号（小端 uint16，A→B 与 B→A 各自独立递增）
+
+接收器分流规则（serve 循环内）：
+  n == 1                    → keepalive 计数（现状不变，V4 证据）
+  n >= 9 且前 2 字节 == "SG" → 校验 sessionTag 匹配本机已参与的活跃会话
+                               → 记录 {来源IP → counter 集合}；不匹配则丢弃
+  其余                      → 丢弃（现状不变）
+```
+
+- 发送侧：会话 goroutine 在窗口内每 2s 向对端虚拟 IP:9 发一个 9 字节载荷（复用 `probeRoomPeersOnce` 同款 DialTimeout→Write 路径）；
+- sessionTag 机制让多个历史会话的迟到包、他房间的探测互不干扰；载荷不加密——它只是尽力而为的证据通道，伪造威胁由"回执仅统计与房间成员列表匹配的来源 IP"兜底；
+- **B 参与的前置条件**：接收器已绑定（虚拟 IP 就绪）。未就绪时 B 不得 POST 回执，提示"组件未就绪无法参与"——这本身也是诊断信息（B 的 A1 级问题）。
+
+### 7.4 协议定义（服务端扩展面，schema 级）
+
+| 端点 | 方法 | 请求 | 响应 | 说明 |
+|---|---|---|---|---|
+| `/rooms/:code/diag-sessions` | POST | 空 body | `201 {sessionId, deadlineUnix}` | 鉴权 = 路径房间码必须对应 active 房间；每房间同时最多 1 个活跃会话（冲突 409）；sessionId 为 16B base64url 服务端随机 |
+| 邀请下发 | —（搭便车） | — | Peers 响应新增可选字段 | `diagInvite: {sessionId, inviterName, expiresAtUnix}`；仅该房间存在未过期会话时出现；`inviterName` 取创建者 POST 时的可选 `nickname` 字段（缺省"房间成员"） |
+| `/rooms/:code/diag-sessions/:id/report` | POST | `{sent, received:[{peerIp, count}]}` ≤256B | `204` | 上报方自报身份（`reporterIp` = body 内 claimed 本机虚拟 IP）；服务端校验其 ∈ 房间成员列表（Peers 数据源）后才接受；同 session 同 reporter 重复上报覆盖（幂等） |
+| `/rooms/:code/diag-sessions/:id` | GET | — | `{deadlineUnix, reports:[{reporterIp, sent, received:[...]}]}` | A 端窗口结束时拉取一次。**定案：独立 GET**（原遗留微决策）——搭 Peers 轮询会让响应常驻膨胀且 5s 周期对"窗口结束即取"太粗 |
+
+路径模板审计扩展：`pathTemplate` 已有 `/rooms/:code/<part>` 两段模式，`diag-sessions` 为三段——归一化为 `/rooms/:code/diag-sessions/*`（对齐现有 `peers` 的模板语义），`report`/`GET` 同模板，不落原始房间码。
+
+### 7.5 服务端存储
+
+**新表**（不复用 operations——那是幂等响应缓存，语义与生命周期都不同）：
+
+```sql
+CREATE TABLE IF NOT EXISTS diag_sessions (
+    id          TEXT PRIMARY KEY,     -- 服务端随机 16B base64url
+    room_id     TEXT NOT NULL,        -- rooms.id 外键（逻辑）
+    inviter_ip  TEXT NOT NULL,
+    nickname    TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL,     -- unix nanos
+    deadline    INTEGER NOT NULL      -- created_at + 90s
+);
+CREATE TABLE IF NOT EXISTS diag_reports (
+    session_id  TEXT NOT NULL,
+    reporter_ip TEXT NOT NULL,
+    sent        INTEGER NOT NULL DEFAULT 0,
+    received    TEXT NOT NULL,       -- JSON: [{peerIp, count}]，写入时已限 ≤256B
+    PRIMARY KEY (session_id, reporter_ip)
+);
+```
+
+- 清理三通道：`teardownRoom` 连带 DELETE（房间回收）；`pruneExpiredRows` 增加两表 7 天 TTL（M-S2 既有机制一行扩展）；活跃期外的会话 GET/上报返回 410；
+- WAL + `SetMaxOpenConns(1)` 语义下，两表写入频率（每会话每端 1 行）不构成竞争面。
+
+### 7.6 客户端状态机
+
+**发起方 A**（诊断面板 V2 格的 SKIP 条目上出现"发起同步诊断"按钮）：
+
+```text
+[创建会话] --201--> [发包循环：每 2s ×10 → 对端 IP:9（§7.3 载荷）]
+                        │  同时本地接收器分流计数（对端→A 的送达证据）
+                        ▼
+                  [窗口耗尽(90s) 或 全员回执到达] → GET 结果
+                        ▼
+                  [V2 补全：PASS "N/M 送达" / FAIL "0/M（对方确认未收到）"]
+                  [无回执 → "对方未参与或版本过旧"（区分度即 §7.7 文案）]
+异常路径：创建 409 → "已有诊断进行中"；POST 网络失败 → V2 维持 SKIP + 提示
+```
+
+**参与方 B**（Peers 轮询解析 `diagInvite`，按 sessionId 去重只提示一次）：
+
+```text
+[提示条 60s] --参与--> [会话 goroutine：每 2s ×10 发载荷 + 接收器分流计数]
+                          │ 挂 ctx（离开房间 / Service.Close / 窗口耗尽 均终止）
+                          ▼
+                    [窗口耗尽 → POST 回执 {sent, received}]（失败静默重试 1 次）
+[忽略] → 不发包不上报（A 侧表现为"未参与"）
+[旧版本] → 未知 JSON 字段静默忽略（无需任何代码）
+```
+
+- 会话 goroutine 全部经 `session.Service` 生命周期管理（Close 终止——对齐心跳/keepalive 的既有模式）；
+- A 与 B 的角色不互斥：多人房间中每个新版客户端都可发起/被邀请，回执按 reporter_ip 汇总。
+
+### 7.7 结果呈现与 V2 补全
+
+- V2 格由恒 SKIP 升级为三种实态：`PASS`（N/M 送达，M≥1）、`FAIL`（0/M 且对方有回执——回程被拦的实锤）、`SKIP 维持`（无回执："对方未参与、客户端未运行或版本过旧"）；
+- 结论区不受影响（§8.3 精简规则：V2 FAIL 计入 blocking 计数，一句话指引不变）；
+- B 端提示条文案注明"参与将向发起者发送你的连通计数"——数据最小化（只有 IP 归属 + 计数，无环境信息）。
+
+### 7.8 防滥用约束
+
+- 每房间**同时最多 1 个**活跃会话（后创建被拒 409）；
+- TTL 固定 90s，不可延长、不可复用；过期 GET/上报 410；
+- burst 总量封顶：每方向 ≤10 包 × 9B（比 keepalive 一小时的量还小）；
+- 创建端点走既有 per-IP 限流（前缀聚合）；邀请字段只在轮询响应中出现、不单独推送；
+- 回执 reporter 必须命中房间成员 IP 才入库；`received` 数组长度 ≤8、每项 count ≤10（写入校验）；
+- 会话与回执 7 天 TTL；回执只含计数不含内容。
+
+### 7.9 用户同意模型（不做静默远程指令）
 
 B 端必经非阻塞提示条 + 显式参与，理由：
 
@@ -228,33 +333,23 @@ B 端必经非阻塞提示条 + 显式参与，理由：
 2. **信任成本**：回执的价值依赖"对端真的参与了"，显式同意赋予回执行为约束力；
 3. **代价极小**：30 秒参与、非阻塞提示、一键完成，游戏场景可接受。
 
-**"B 未参与"本身也是诊断信息**：TTL 耗尽无回执 → 报告输出"对方未参与（客户端未运行、忽略了邀请、或其 Room API 通路异常）"——直接区分"对端 SoGame 没开"与"对端开着但网络不通"。
+**"B 未参与"本身也是诊断信息**：TTL 耗尽无回执 → 直接区分"对端 SoGame 没开 / 版片过旧"与"对端开着但网络不通"。
 
-### 7.4 协议定义（服务端扩展面）
+### 7.10 测试计划
 
-| 端点 | 方法 | 说明 |
-|---|---|---|
-| `/rooms/:code/diag-sessions` | POST | 创建会话；幂等键复用现有机制；返回 `{sessionId, deadline}`；走既有 per-IP 限流 |
-| 邀请下发 | —（**搭便车，零新端点**） | Peers 轮询响应加可选字段 `diagInvite{sessionId, inviterName, expiresAt}`；仅在有活跃会话时出现 |
-| `/rooms/:code/diag-sessions/:id/report` | POST | 各自回执上报；body ≤256B（现有 `MAX_BODY_BYTES=4096` 内） |
-| 结果拉取 | GET `/rooms/:code/diag-sessions/:id` | A 端汇总；或回执到达时随下一次 Peers 轮询搭车返回（省一个端点，实施时定） |
-| 存储 | 房间内单活跃会话记录 | 复用 operations 表模式；随房间销毁清理，7 天 TTL 清理已有（M-S2 修复） |
+| 层 | 策略 |
+|---|---|
+| 服务端 httptest | 创建/409 冲突/过期 410、回执成员校验（非成员拒）、重复上报幂等覆盖、GET 汇总、邀请字段仅活跃期出现、teardown 连带清理、TTL prune、限流 |
+| 载荷编解码 | 9B 布局表驱动（含截断/错 magic/错 sessionTag 丢弃、counter 去重） |
+| 接收器分流 | keepalive 1B 与 L2 9B 并存互扰（P1 既有 TestKeepaliveReceiver 扩展） |
+| 客户端状态机 | 发起/参与/忽略/取消/窗口耗尽全路径；race 门禁 |
+| 端到端（本地双实例） | room-api-mock 扩展 diag 端点，双 Service 实例互发互收 |
 
-安全沿用既有红线：路径模板审计（`/rooms/:code/diag-sessions`）、429 带 `Retry-After`、房间码不落日志。
-
-### 7.5 防滥用约束
-
-- 每房间**同时最多 1 个**活跃会话（后创建被拒 409）；
-- TTL 固定 90s，不可延长、不可复用；
-- burst 总量封顶：每方向 ≤10 包 × 64B（比 keepalive 一小时的量还小）；
-- 创建端点走既有 per-IP 限流（前缀聚合）；邀请字段只在轮询响应中出现、不单独推送；
-- 会话与回执 7 天 TTL；回执只含计数不含内容。
-
-### 7.6 版本兼容
+### 7.11 版本兼容与实施节奏
 
 - 邀请/回执字段对旧客户端是未知 JSON 字段——旧版静默忽略，不报错（向后兼容）；
 - B 为旧版 → A 收不到回执 → 报告如实显示"对方版本过旧，无法参与同步诊断"；
-- L2 上线列入 room-api 发版窗口（`AGENTS.md` §8.1 #2 同批部署）。
+- **节奏**：服务端协议代码先行入库（随下次 room-api 部署窗口，`AGENTS.md` §8.1 #2 同批）；客户端随 2.3 发版（2.2 正在发布，不回填）——服务端先上、客户端后上无兼容问题，反之则不行。
 
 ---
 
@@ -352,7 +447,7 @@ type CheckItem struct {
 | 积木④：PingHost 三态增强 | `platform.PingHost` 区分"超时 / 目标不可达 / **工具被拦**"（exec 运行失败 ≠ 超时）——D1 的 SKIP 判定依赖此增强 | 改造 |
 | 一键修复通道 | **只复用既有通道**：重新连接（`webui.Connect` 既有流程）/ 重建防火墙规则（`platform.AddFirewallRule`/`RemoveFirewallRule`）；无新增系统修改路径 | 复用 |
 | 触发器 | 手动按钮常驻房间界面 + 连接失败计数器（2 次自动触发诊断面板展开） | 新增 |
-| L2 服务端 | room-api：3 个新路由 + Peers 响应扩展字段 + 会话存储（§7.4） | P2 |
+| L2 服务端 | room-api：3 个端点（POST 会话 / POST 回执 / GET 结果，schema 见 §7.4）+ Peers 响应扩展字段 + 两张新表（§7.5） | P2 |
 | webui 绑定 | `RunDiagnostics(ctx) []CheckItem` + 进度事件 + `ExecuteFix(action)`（带确认语义）+ L2 的发起/参与/忽略 | 新增 |
 | 前端 | 两模式房间内"诊断"按钮 + 结果面板（四态符号渲染 §8.4 / 分层分组 / 一键修复按钮+确认弹窗+修复后自动复检）+ 失败 2 次自动展开 + 复制报告 + L2 提示条 | 新增 |
 
@@ -378,7 +473,7 @@ type CheckItem struct {
 | 期 | 内容 | 依赖 |
 |---|---|---|
 | **P1** | 诊断框架 + 第一层（A/R/F/C）+ 第二层（S）+ 第三层（T/D + **V 组被动层**）+ 报告（四态符号 + §8.4 句式）+ 复制导出 + 一键修复通道（§8.5 白名单：重新连接/重建防火墙规则）+ 前端面板 + **失败 2 次自动触发** | 纯客户端；4 个新增积木 |
-| **P2** | L2 双向验证会话（服务端协议 + 客户端参与流程 + V2 格补全） | room-api 发版窗口（随 §8.1 #2 同批）；客户端版本门槛（旧版对端显示"版本过旧"） |
+| **P2** | L2 双向验证会话（服务端协议 §7.4-7.5 + 客户端状态机 §7.6 + V2 格补全 §7.7） | 服务端先行入库、随下次 room-api 部署窗口上线；客户端随 2.3 发版（顺序不可反：服务端先上无兼容问题）；旧版对端显示"版本过旧" |
 | **P3**（可选） | MTU 黑洞探测 / UDP 高级探测（源绑定验证）/ 杀软特征库 | 按用户反馈的真实痛点决定，不默认排期 |
 
 ---

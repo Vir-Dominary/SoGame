@@ -355,6 +355,7 @@ Wintun MIT、Go/npm 依赖各自许可证）。详见 NOTICE、TRADEMARK.md、TH
 | `docs/AUDIT_REPORT_2026-11-12.md` | 全项目代码审计报告（含同日完成的修复记录与升级须知） |
 | `docs/AUDIT_REPORT_2026-11-24.md` | 全项目代码审计报告·第二轮（守护进程一体化专项 + rooms 测试/race 首次真实运行 + B-1 桥接实证；修复项含 NAT 检测重构与 V-1 race 修复） |
 | `docs/DIAGNOSTICS_DESIGN.md` | 联机诊断机制设计方案（分层检查规范 + 双向验证会话协议；一键诊断的实现依据，实施分期 P1/P2/P3） |
+| `docs/TAP_ADAPTER_RESILIENCE_DESIGN.md` | TAP 适配器安装与认领自愈方案（多实例甄别/防抢卡/失败分类/超时预算 + 诊断 A6-A8 检测项；修复顺序与验收标准） |
 | `internal/netbird/rpc/README.md` | daemon.proto 生成代码说明 |
 | `THIRD_PARTY_LICENSES/` | 第三方组件许可证 |
 
