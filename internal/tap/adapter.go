@@ -111,6 +111,11 @@ func FindRenameCandidate(newName string) (*nic.Info, error) {
 // 或未来出现的新过滤驱动）锁定名称的适配器：HrRenameConnection 对被锁定的适配器会返回
 // "Incorrect function"，此时自动跳到下一个候选继续尝试。
 //
+// 认领前做归属甄别（ownership.go）：持有非游戏网段 IPv4 地址的适配器
+// 视为其他软件（OpenVPN/加速器）正在使用，跳过——认领会把对方在用的
+// 网卡改名并接管配置，对方软件随即故障，且卸载对方软件时会连带删除
+// 被误认领的网卡。
+//
 // 过滤 miniport（IsFilterInterface=true）会被直接跳过，不参与改名尝试。
 func RenameCandidate(newName string, timeout time.Duration) (*nic.Info, error) {
 	target := strings.TrimSpace(newName)
@@ -136,6 +141,11 @@ func RenameCandidate(newName string, timeout time.Duration) (*nic.Info, error) {
 		}
 		// 只认 TAP-Windows 适配器
 		if !IsWindowsDescription(info.Description) {
+			continue
+		}
+		// 归属甄别（B-2）：其他软件在用/无法判定的适配器跳过。
+		if shouldSkipForOwnership(info) {
+			skipped = append(skipped, info.FriendlyName+"(归属跳过)")
 			continue
 		}
 		// 尝试重命名：失败可能是适配器被过滤驱动锁定，也可能是适配器刚创建尚未完成 PnP 初始化。
