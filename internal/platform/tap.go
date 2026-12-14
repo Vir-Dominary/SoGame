@@ -461,18 +461,19 @@ func createSoGameAdapter() (TapInstallStatus, error) {
 		return TapInstallFailed, fmt.Errorf("获取 TAP 安装后快照失败: %w", err)
 	}
 
-	created, err := tapadapter.FindNewWindowsAdapter(before, after)
+	// F-5：差分候选（1 个或多个）交由认领甄别——ghost 残留场景下
+	// 多候选不再终止流程，而是按稳定性排序逐块认领（详见 ClaimNewAdapter）。
+	candidates, err := tapadapter.FindNewWindowsAdapter(before, after)
 	if err != nil {
 		return TapInstallFailed, err
 	}
 
-	logger.Infof("  新建 TAP 适配器: %s (LUID=%d)", created.FriendlyName, created.Luid)
-
-	if err := tapadapter.RenameAdapter(created.Luid, SoGameAdapterName); err != nil {
-		return TapInstallFailed, fmt.Errorf("重命名新建 TAP 适配器失败: %w", err)
+	created, err := tapadapter.ClaimNewAdapter(candidates, SoGameAdapterName, 10*time.Second)
+	if err != nil {
+		return TapInstallFailed, fmt.Errorf("认领新建 TAP 适配器失败: %w", err)
 	}
 
-	logger.Infof("  TAP 适配器已重命名为 '%s'", SoGameAdapterName)
+	logger.Infof("  新建 TAP 适配器已认领: %s (LUID=%d)", created.FriendlyName, created.Luid)
 
 	if err := RestartTapInterface(SoGameAdapterName); err != nil {
 		return TapInstallFailed, fmt.Errorf("重启 SoGame 专属适配器失败: %w", err)

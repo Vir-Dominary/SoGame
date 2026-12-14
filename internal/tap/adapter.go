@@ -160,7 +160,7 @@ func RenameCandidate(newName string, timeout time.Duration) (*nic.Info, error) {
 			// 验证超时：尝试改回原名，避免留下被改名但未验证的适配器。
 			// 回滚失败只记录（B-6）——适配器此时处于中间名状态，
 			// 下次连接的认领/重建流程可收敛，静默丢弃证据不可取。
-			if rollbackErr := nic.RenameConnection(info.Luid, info.FriendlyName); rollbackErr != nil {
+			if rollbackErr := renameConnection(info.Luid, info.FriendlyName); rollbackErr != nil {
 				logger.Warnf("验证 TAP 适配器 %q 改名超时且回滚失败（%v）：适配器暂处于中间名状态，下次连接将重新收敛", info.FriendlyName, rollbackErr)
 			} else {
 				logger.Warnf("验证 TAP 适配器 %q 改名超时，已改回原名", info.FriendlyName)
@@ -186,7 +186,7 @@ func RenameCandidate(newName string, timeout time.Duration) (*nic.Info, error) {
 func renameWithRetry(luid uint64, name string, maxRetries int, delay time.Duration) error {
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		lastErr = nic.RenameConnection(luid, name)
+		lastErr = renameConnection(luid, name)
 		if lastErr == nil {
 			return nil
 		}
@@ -210,7 +210,7 @@ func waitFriendlyName(name string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for {
-		if _, err := nic.FindByFriendlyName(name); err == nil {
+		if _, err := findByFriendlyName(name); err == nil {
 			return nil
 		} else {
 			lastErr = err
@@ -221,3 +221,9 @@ func waitFriendlyName(name string, timeout time.Duration) error {
 		time.Sleep(200 * time.Millisecond)
 	}
 }
+
+// 注入点（F-5 认领链路可测性）：ClaimNewAdapter/RenameCandidate/
+// renameWithRetry 经包级变量调用底层改名（findByFriendlyName 已在
+// resolve.go 注入，此处不重复声明）；测试可替换为替身（生产恒为
+// nic 真实实现）。
+var renameConnection = nic.RenameConnection
