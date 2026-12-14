@@ -157,9 +157,14 @@ func RenameCandidate(newName string, timeout time.Duration) (*nic.Info, error) {
 		}
 		// 验证改名已生效
 		if err := waitFriendlyName(target, timeout); err != nil {
-			// 验证超时：尝试改回原名，避免留下被改名但未验证的适配器
-			_ = nic.RenameConnection(info.Luid, info.FriendlyName)
-			logger.Warnf("验证 TAP 适配器 %q 改名超时，已改回原名", info.FriendlyName)
+			// 验证超时：尝试改回原名，避免留下被改名但未验证的适配器。
+			// 回滚失败只记录（B-6）——适配器此时处于中间名状态，
+			// 下次连接的认领/重建流程可收敛，静默丢弃证据不可取。
+			if rollbackErr := nic.RenameConnection(info.Luid, info.FriendlyName); rollbackErr != nil {
+				logger.Warnf("验证 TAP 适配器 %q 改名超时且回滚失败（%v）：适配器暂处于中间名状态，下次连接将重新收敛", info.FriendlyName, rollbackErr)
+			} else {
+				logger.Warnf("验证 TAP 适配器 %q 改名超时，已改回原名", info.FriendlyName)
+			}
 			skipped = append(skipped, info.FriendlyName+"(验证超时)")
 			continue
 		}

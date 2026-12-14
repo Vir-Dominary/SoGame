@@ -3,18 +3,24 @@
 package tap
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"sogame/internal/logger"
+	"sogame/internal/syspath"
 
 	"golang.org/x/sys/windows"
 )
+
+// driverInstallTimeout 是 pnputil 驱动安装的预算（B-4）。
+const driverInstallTimeout = 90 * time.Second
 
 // RemoveOwnedAdapter 移除 SoGame 记忆 GUID 对应的 TAP-Windows 适配器实例，
 // 用于驱动升级流程中解绑自己设备上的旧驱动。
@@ -146,10 +152,17 @@ func InstallDriverToStore() error {
 	infPath := filepath.Join(tapDir, "OemVista.inf")
 	logger.Infof("正在安装 TAP 驱动到驱动存储: %s", infPath)
 
-	cmd := exec.Command("pnputil", "/add-driver", infPath, "/install")
+	// System32 绝对路径（防 PATH 劫持提权面）+ 90s 预算（B-4：杀软
+	// 挂住 pnputil 时必须可超时返回）。
+	ctx, cancel := context.WithTimeout(context.Background(), driverInstallTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, syspath.System32("pnputil.exe"), "/add-driver", infPath, "/install")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("安装 TAP 驱动超时（安全软件可能在扫描驱动文件，请稍后重试或将其加入信任区）: %w", ctx.Err())
+		}
 		return fmt.Errorf("%w（原始输出: %s）", ClassifyDriverInstallError(err, string(output)), strings.TrimSpace(string(output)))
 	}
 	logger.Infof("TAP 驱动安装到驱动存储成功")
