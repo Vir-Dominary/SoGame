@@ -338,7 +338,10 @@ func EnsureSoGameAdapter() (TapInstallStatus, error) {
 	return createSoGameAdapter()
 }
 
-// installTapDriver 安装 TAP 驱动到系统驱动存储
+// installTapDriver 安装 TAP 驱动到系统驱动存储。
+// 失败经 tapadapter 三哨兵分类（B-3）：文件缺失/签名拒绝不盲目 /force
+// 重试（对它们重试毫无价值——/force 的适用场景是同版驱动覆盖冲突），
+// 哨兵错误文本自带人话解决方法。
 func installTapDriver() (TapInstallStatus, error) {
 	exePath, err := os.Executable()
 	if err != nil {
@@ -349,7 +352,8 @@ func installTapDriver() (TapInstallStatus, error) {
 
 	tapDir, err := tapadapter.FindDriverDir(baseDir, wd)
 	if err != nil {
-		return TapInstallFailed, err
+		// 驱动目录不存在：文件缺失形态，直接给哨兵（不重试）。
+		return TapInstallFailed, fmt.Errorf("%w: %v", tapadapter.ErrDriverFilesMissing, err)
 	}
 
 	logger.Infof("正在安装 TAP 驱动，驱动目录: %s", tapDir)
@@ -361,21 +365,21 @@ func installTapDriver() (TapInstallStatus, error) {
 	pnputilCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	pnputilOutput, pnputilErr := pnputilCmd.CombinedOutput()
 	if pnputilErr != nil {
+		// 先分类：文件缺失/签名拒绝直接返回（/force 重试对它们无意义）。
+		if classified := tapadapter.ClassifyDriverInstallError(pnputilErr, string(pnputilOutput)); classified != tapadapter.ErrDriverInstallBlocked {
+			return TapInstallFailed, fmt.Errorf("%w（原始输出: %s）", classified, strings.TrimSpace(string(pnputilOutput)))
+		}
 		logger.Warnf("  pnputil /add-driver 失败: %v, 输出: %s", pnputilErr, strings.TrimSpace(string(pnputilOutput)))
 		logger.Infof("  重试: 使用 /force 标志...")
 		pnputilCmd2 := exec.Command("pnputil", "/add-driver", infPath, "/install", "/force")
 		pnputilCmd2.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		pnputilOutput2, pnputilErr2 := pnputilCmd2.CombinedOutput()
 		if pnputilErr2 != nil {
-			return TapInstallFailed, fmt.Errorf("添加 TAP 驱动到驱动存储失败: %v, 输出: %s; /force 重试失败: %v, 输出: %s",
-				pnputilErr,
-				strings.TrimSpace(string(pnputilOutput)),
-				pnputilErr2,
-				strings.TrimSpace(string(pnputilOutput2)),
-			)
-		} else {
-			logger.Infof("  pnputil /add-driver /force 成功")
+			return TapInstallFailed, fmt.Errorf("%w（原始输出: %s）",
+				tapadapter.ClassifyDriverInstallError(pnputilErr2, string(pnputilOutput2)),
+				strings.TrimSpace(string(pnputilOutput2)))
 		}
+		logger.Infof("  pnputil /add-driver /force 成功")
 	} else {
 		logger.Infof("  pnputil /add-driver 成功")
 	}

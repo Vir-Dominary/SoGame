@@ -126,6 +126,9 @@ func normalizeNetCfgIDForMatch(id string) string {
 
 // InstallDriverToStore 将随程序分发的 TAP 驱动安装到 Windows 驱动存储。
 // 使用 pnputil /add-driver /install，会自动替换同硬件 ID 的旧版本驱动。
+// 失败经 classifyDriverInstallError 分类为哨兵错误（B-3）：
+// 文件缺失/签名拒绝不再盲目重试（对它们重试毫无价值），哨兵错误文本
+// 自带人话解决方法。
 func InstallDriverToStore() error {
 	exePath, err := os.Executable()
 	if err != nil {
@@ -136,7 +139,8 @@ func InstallDriverToStore() error {
 
 	tapDir, err := FindDriverDir(baseDir, wd)
 	if err != nil {
-		return fmt.Errorf("查找 TAP 驱动目录失败: %w", err)
+		// 驱动目录不存在：文件缺失形态，直接给哨兵（不重试）。
+		return fmt.Errorf("%w: %v", ErrDriverFilesMissing, err)
 	}
 
 	infPath := filepath.Join(tapDir, "OemVista.inf")
@@ -146,7 +150,7 @@ func InstallDriverToStore() error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("pnputil /add-driver 失败: %w, 输出: %s", err, strings.TrimSpace(string(output)))
+		return fmt.Errorf("%w（原始输出: %s）", ClassifyDriverInstallError(err, string(output)), strings.TrimSpace(string(output)))
 	}
 	logger.Infof("TAP 驱动安装到驱动存储成功")
 	return nil
