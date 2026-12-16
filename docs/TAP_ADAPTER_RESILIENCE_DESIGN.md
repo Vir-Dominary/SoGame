@@ -1,164 +1,50 @@
-# TAP 适配器安装与认领自愈方案
+# TAP 适配器安装与认领自愈方案（收尾版）
 
-- **日期**：2026-12-08
-- **状态**：方案待审查（审查通过后按 §6 修复顺序执行）
-- **背景触发**：用户实测报告两个真实场景——**TAP 网卡安装失败如何解决**、**安装重复（多块 TAP）如何解决**；全量读码（`internal/platform/tap.go` 编排 + `internal/tap/` 定位/差分/改名/设备层）发现两者背后共 6 处缺陷。
-- **关联**：`docs/DIAGNOSTICS_DESIGN.md`（诊断 A 组扩展项 A6-A8 引用本文）、`AGENTS.md` §8.5 修复分级模型
+- **日期**：2026-12-08 初稿（feature/wireguard 分支，基于旧代码）→ 2026-12-14 重写为 main 基线 → 2026-12-16 收尾归档
+- **状态**：**已实施完毕**——F-1~F-5 全部合入 main（`a96e8a6 merge: integrate fix/tap-resilience into main`，5 个修复提交）
+- **背景触发**：真实用户反馈"网络适配器安装失败：新建 tap-windows 适配器不唯一"，客服只能指导手动删卡+手动改名；全量读码后发现该报错背后是永久死循环，且伴随多个高危缺陷。
 
 ---
 
-## 1. 问题与根因矩阵
+## 1. 方案演进史（为什么有两版）
 
-用户场景 → 代码缺陷的映射（行号为 2026-12-08 读码基线）：
-
-| # | 位置 | 缺陷 | 对应场景 |
-|---|---|---|---|
-| D-1 | `internal/tap/create.go:59-61` | `FindNewWindowsAdapter` 差分发现**多块新实例直接报错返回，不清理不认领**。此后每次重连：记录 Missing → 再创建 → tapinstall 又建新实例 → 又不唯一 → **永久死循环**（重连永远失败） | 安装重复 + 安装失败 |
-| D-2 | `internal/platform/tap.go:103 renameTapAdapterByNic` | **盲认领第一块 TAP**：用户装有 OpenVPN/加速器（同用 tap-windows 驱动）时可能抢走对方正在用的卡，弄坏其他软件且被其卸载时连带删除 SoGame 卡 | 安装重复 |
-| D-3 | `internal/platform/tap.go:379-397` | tapinstall/pnputil 失败仅盲目重试一次，**无失败分类**（文件缺失/签名拒绝/杀软拦截的处置与文案完全不同）；首次失败留下的半成品实例无人清理 | 安装失败 |
-| D-4 | `internal/tap/adapter.go:118`、`create.go:65` | 改名单次执行：PnP 枚举未稳定时 `HrRenameConnection` 报 `Incorrect function`——`tap.go:44-58` 的 6s 经验等待是赌概率，改名失败即整个流程失败 | 安装失败 + 重复 |
-| D-5 | `EnsureSoGameAdapter` 编排整体 | **无超时预算**：pnputil/tapinstall 被杀软挂住时，经典模式 `classicBusy` 互斥（M-W1 引入）被无限占用，用户连"断开"以外的任何操作都做不了 | 安装失败 |
-| D-6 | `internal/platform/tap.go:117-128` | `isTapDriverInstalled` 用"是否有 TAP 实例"判断"驱动是否已装"——语义错位：实例可全被卸载而驱动包仍在存储（白白重跑 pnputil）；实例存在但驱动损坏时不重装 | 安装失败 |
-
-**场景因果链**（为什么用户会看到这两个现象）：
-
-```text
-安装失败：杀软拦 tapinstall / 驱动文件缺失 → 盲目重试再失败 → 半成品实例残留
-              └→ 残留实例使下次差分"不唯一"（D-1）→ 死循环 → 表现为"安装失败且重试无用"
-安装重复：上次安装中断/多软件共存产生多块 TAP → 盲认领（D-2）或差分报错（D-1）
-              → 没有甄别机制 → 表现为"系统里多块 TAP，不知道哪块是 SoGame 的"
-```
-
-## 2. 设计原则
-
-1. **幂等自愈**：任何时刻中断（断电/杀软拦截/用户强杀），下次连接都能收敛到"恰好一块可用的 SoGame-VPN"；
-2. **不碰他软件**（对齐 §8.5 ⛔ 项）：永不删除/禁用/改配非 SoGame 的 TAP 实例——无法从外部判定某块 TAP 属于谁，宁可多建一块裸卡（无害：无 IP 无路由），不做有损清理；
-3. **失败可诊断**：每类失败形态映射到一句人话解决方法（衔接诊断面板 FAIL 文案规范——"原因+解决方法"成对）；
-4. **全部修复落在既有"重新连接"一键修复通道内部**（幂等、仅动 SoGame 自有资源），不新增修复动作白名单。
-
-## 3. 修复项实施规范（R-1 ~ R-5）
-
-### R-1 多实例甄别认领（解除死循环，对应 D-1）
-
-**改动文件**：`internal/tap/create.go`、`internal/platform/tap.go`
-
-- `FindNewWindowsAdapter(before, after)` 签名改为返回 `([]nic.Info, error)`（多候选是**正常状态**而非错误）；
-- 新增 `ClaimNewAdapter(candidates []nic.Info, name string) (*nic.Info, error)`：
-  - 排序优先级：`OperStatus==1 && AdminStatus==1` → `AdminStatus==1` → 其余；
-  - 按序逐块尝试 `RenameAdapter(luid, name)`——**第一个改名成功者即锁定**（改名是互斥的：一块改名成功后，后续块的改名目标名已被占用，天然不会重复认领）；
-  - 全部改名失败 → 返回 `ErrAdapterNotReady`（由调用方走 R-4 的等待重试路径，而非放弃）；
-- `platform/tap.go createSoGameAdapter`：`FindNewWindowsAdapter` 返回 N≥1 即进入 `ClaimNewAdapter`；N==0 维持现错误；
-- 死循环断点：认领成功后 `rememberCurrentSoGameAdapter()` 记忆 GUID——下次连接走 ① 路径直接命中，不再 tapinstall。
-
-**不清理多余候选**（原则 2）：残留的裸 TAP 由检测项 A6 提示用户自行处理。
-
-### R-2 认领前归属甄别（防抢卡，对应 D-2）
-
-**改动文件**：`internal/tap/adapter.go`（`FindRenameCandidate`）、新增 `internal/tap/ownership.go`
-
-- 包级注入点（可测性，对齐 `device.go:32` 先例）：`var ipv4InfoByLuid = nic.IPv4InfoByLuid`；
-- `FindRenameCandidate(newName)` 候选循环内逐块甄别：
-
-```text
-候选 TAP 的 IPv4 状态                     → 判定
-────────────────────────────────────────────────
-无任何单播 IPv4                            → 裸卡，可认领（优先）
-仅 169.254.* (APIPA)                       → 未配置/半成品，可认领
-有 10.10.10.0/24 内地址                    → 改名丢失的旧 SoGame 卡，可认领（正是目标）
-有其他网段 IPv4（如 10.8.0.x/任意）          → 正被其他软件占用，跳过【从严】
-```
-
-- **从严原则（上轮拍板问题的默认答案）**：有非 link-local 且非游戏网段的 IPv4 即跳过，不做 IP 段白名单启发——漏认领的代价只是多建一块裸卡，抢卡的代价是弄坏其他软件；
-- 全部候选在用 → 认领失败，走创建新实例路径（现状已有）；
-- `ClaimNewAdapter`（R-1）内部同规则甄别（差分新实例理论上都是裸卡，防御性应用）。
-
-### R-3 安装失败分类（对应 D-3 + D-6）
-
-**改动文件**：`internal/platform/tap.go`（`installTapDriver`/`createSoGameAdapter`）
-
-哨兵错误类型（连接错误路径与诊断文案据此映射）：
-
-| 哨兵 | 检测依据 | 用户文案（衔接 §8.4 句式） |
+| 版本 | 基线 | 结论 |
 |---|---|---|
-| `ErrDriverFilesMissing` | `FindDriverDir`/`FindTapinstall` 失败（安装文件不存在） | "安装文件缺失（可能被安全软件删除或解压不完整），导致无法安装虚拟网卡。解决方法：重新下载完整安装包，或将 SoGame 目录加入安全软件信任区后重试" |
-| `ErrDriverSignatureRejected` | pnputil/tapinstall 输出含签名错误特征（`signature`/`0xE000022F` 等码表，实施时实测补全） | "系统拒绝了虚拟网卡驱动（驱动签名校验失败），导致无法安装。解决方法：在安全软件中将 SoGame 目录加白；仍失败请反馈开发者" |
-| `ErrDriverInstallBlocked`（兜底） | 两次重试均失败且无上述特征 | "虚拟网卡安装被拦截（多为安全软件所致），导致无法联机。解决方法：暂时退出安全软件或将其加入信任区后点「重新诊断」" |
+| 初稿（2026-12-08，feature/wireguard 分支） | wireguard 分支的 tap 模块 | 分析出 D-1~D-6 缺陷并设计 R-1~R-5 |
+| 重写（2026-12-14） | 发现**main 才是最新 TAP 代码**（wireguard 分支的 tap 模块停留在 2026-06-22 分叉点，main 此后独立完成 20+ 个 TAP 专项提交：SetupAPI 进程内安装、半成品 defer 清理、改名重试+遍历候选、IsFilterInterface 系统过滤标志等） | 初稿的 D-1/D-3/D-4 已被 main 独立解决；重写为针对 main 的 B-1~B-7 风险 + F-1~F-5 修复 |
+| **收尾（本文）** | main @a96e8a6 | F-1~F-5 实施完毕归档 |
 
-- 盲目 `/force` 重试保留（签名拒绝场景 `/force` 无意义，分类后跳过）；
-- **D-6 驱动预检降级为可选**（实施时按代价定）：`isTapDriverInstalled` 语义修正的真实收益是省一次幂等 pnputil 调用，代价是引入输出解析/注册表查询的本地化风险——**本轮不 做**，留待实测发现 pnputil 慢再补（如实记录，不为对称而对称）。
+> **教训**：wireguard 发布分支（2.2）的 tap 模块仍是 6 月旧版——线上用户带着死循环缺陷。`feature/wireguard ↔ main` 大合并是消除分裂的关键路径（待办，见 §5）。
 
-### R-4 改名稳定重试（对应 D-4）
+## 2. 风险 → 修复映射（全部已实施）
 
-**改动文件**：`internal/tap/adapter.go`、`internal/tap/create.go`
-
-- `RenameCandidate` 与 `RenameAdapter` 失败时统一重试：2s 间隔 × 3 次（总预算 ≤8s，覆盖 PnP 枚举完成窗口；"Incorrect function" 是最常见形态，对所有失败统一重试无需特征匹配）；
-- 重试成功 → 正常返回；3 次均败 → 返回原错误（R-1 的 `ErrAdapterNotReady` 路径承接差分新实例场景）。
-
-### R-5 安装流程超时预算（对应 D-5）
-
-**改动文件**：`internal/platform/tap.go`、`internal/tap` 相关函数签名
-
-- `EnsureSoGameAdapter(ctx)` 增 ctx 参数（90s 预算），调用方 `webui/app.go Connect` 传入（Connect 自身已被 `classicBusy` 互斥保护，ctx 与互斥配合）；
-- 贯通点：`installTapDriver`/`createSoGameAdapter` 的 pnputil/tapinstall 改 `exec.CommandContext`；`ConfigureTapInterface`/`RestartTapInterface` 的 netsh 同理（链路上每个子进程都可被杀软挂住）；
-- 超时返回 `ErrAdapterSetupTimeout` → 文案"虚拟网卡准备超时（安全软件可能在扫描），请稍后重试或将 SoGame 加入信任区"；
-- `nic` 包的 API 调用（SetDeviceStatus/Wait）已有各自 10s Wait 超时，不重复包裹。
-
-## 4. 诊断检测项扩展（A6 ~ A8，diagnose A 组）
-
-全部落 `internal/diagnose/checks_local.go checkAdapterClassic`，数据源均 P1 已有积木；文案遵守 §8.4 句式（advisory WARN 必带消解语）：
-
-| # | 检查 | 数据源 | 判定 |
+| 风险 | 内容 | 修复 | 提交 |
 |---|---|---|---|
-| A6 | 多 TAP 归属甄别 | `nic.List` + `IPv4InfoByLuid` 逐块 + `KnownAdapter` GUID 排除自己 | 他软件在用卡（有非游戏段 IP）→ PASS 附注"检测到其他软件的 TAP 网卡（属于 OpenVPN/加速器类），不影响联机，无需处理"；裸置/半成品卡 → WARN"存在未使用的 TAP 网卡（可能为残留），不影响联机；如需清理，请在设备管理器中卸载对应软件后再试" |
-| A7 | 半成品实例 | `AdminStatus==1 && OperStatus!=1` 的 TAP | WARN"存在异常状态的 TAP 网卡实例（可能为安装中断残留），不影响本次联机；在设备管理器中卸载该设备后重新连接即可重建" |
-| A8 | 认领错位 | `LoadKnownAdapter` GUID × 现名卡的 `NetCfgIDFromLuid` 交叉验证 | 不一致 → WARN"虚拟网卡身份与上次记录不符（可能被其他软件改动），不影响联机；重新连接即可刷新记录" + FixAction=reconnect（白名单既有动作） |
+| B-1（高危·破坏性） | `UpgradeTapDriver` 移除**全系统** tap0901 设备——用户点"升级驱动"即拔掉 OpenVPN/加速器的网卡，断联且无法自愈 | **F-1**：`RemoveOwnedAdapter` 按记忆 GUID（设备注册表 `NetCfgInstanceId` 归一化比对）只删自有设备；步骤 3 失败的中间态注明可自愈 | `853fa57` |
+| B-2（高） | 认领盲选可能抢其他软件**在用**的 TAP 卡（改名+接管 IP+重启），对方软件故障且卸载时连带删卡交叉污染 | **F-2**：认领前归属甄别（`ownership.go`）——持有非 link-local 且非 `10.10.10.0/24` 的 IPv4 即跳过（从严原则，不做 IP 段启发）；仅裸卡/APIPA/游戏段旧卡可认领 | `f546e1b` |
+| B-3（中） | 安装失败盲目 `/force` 重试 + 裸输出上屏，无分类无指引 | **F-3**：三哨兵（`errors.go`）——`ErrDriverFilesMissing`（目录缺失/退出码 2，语言无关）/`ErrDriverSignatureRejected`（0xE000022F/0x800B010x + 双语特征）/`ErrDriverInstallBlocked`（兜底，多指杀软），错误文本即"原因+解决方法"人话句；文件缺失/签名拒绝不再盲目重试 | `720d586` |
+| B-4（中） | pnputil/netsh 无超时——杀软挂住时连接流程永久阻塞 | **F-4**：`EnsureSoGameAdapter` 内部 90s 预算贯通（签名零改动）；`ConfigureTapInterface`/`SetInterfaceMetric` 30s；超时错误带安全软件指引 | `2b31765` |
+| B-7（红线） | pnputil/netsh 裸名经 PATH 解析（管理员进程提权劫持面） | **F-4**：全部 System32 绝对路径（`syspath` 积木） | `2b31765` |
+| **用户场景**（死循环） | 差分见 ghost+真新建多候选 → 报"新建不唯一"终止且不清理 → 每次重连重复 → **永久失败，只能手动删卡+手动改名** | **F-5**：`FindNewWindowsAdapter` 多候选为正常状态返回全部；`ClaimNewAdapter` 按稳定性排序（Oper/Admin 均 up 优先）→ 归属甄别 → 逐块改名（`renameWithRetry` 吸收 PnP 未就绪）+ 验证生效，成功即锁定；全败才报错并列原因。**用户手动操作彻底消失** | `f69e7f9` |
+| B-6（低） | 改名验证超时的回滚失败静默 `_ =` 丢弃 | 记录中间名状态与"下次连接重新收敛"日志 | `2b31765`/`f69e7f9` |
+| B-5（低） | 差分多候选报错（=用户场景的代码形态） | 由 F-5 认领路径根治 | `f69e7f9` |
 
-**A1 文案同步升级**（依赖 R-1/R-2 落地）："多块 TAP 且无记录"的 WARN 文案从"无法确定该用哪一块"改为"检测到多块 TAP 网卡（其他块属于其他软件），连接时将自动甄别——当前不影响联机"。
+## 3. 测试与验证记录
 
-## 5. 测试计划
+- **单测**：15 个新用例全绿——归属四形态矩阵（裸/仅APIPA/游戏段/他网段/混合/查询失败从严）、失败七形态分类（真实子进程构造退出码）、认领五场景（稳定优先/次稳回退/在用跳过/全败列因/miniport 过滤）、GUID 归一化；
+- **回归**：main 全量 `go test -race` 4 包全绿、vet 干净；
+- **真机冒烟**（2026-12-14，本机为多 TAP 共存环境：Array SSL VPN 与 SoGame 同驱动并存）：`taptest resolve`（GUID 命中）+ `ensure --yes`（解析→重启→`TapAlreadyInstalled`）全链路通过。
 
-| 层 | 用例 |
+## 4. 已知未修项（如实记录，非遗忘）
+
+| 项 | 理由 |
 |---|---|
-| `internal/tap` 单测（新增，注入 `ipv4InfoByLuid`/exec 替身） | R-1：多候选排序认领/改名成功即锁定/全失败返回 NotReady；R-2：四种 IP 形态甄别矩阵（裸/仅 APIPA/游戏段/他软件段）+ 全在用走创建；R-4：改名重试成功/3 次耗尽 |
-| `internal/platform` | R-3：三类哨兵错误的输出特征匹配表驱动；R-5：ctx 超时中断子进程（fake exec 慢执行） |
-| `internal/diagnose` | A6/A7/A8 判定矩阵入既有表驱动；全环境跑 `TestAllCheckItemsRespectCopyRules`（消解语文案防线自动覆盖新项） |
-| 回归门禁 | 主 module 20 包 `go test -race` 全绿；`build-all.ps1` 出包 |
+| 驱动存储预检（原 D-6：以"有无 TAP 实例"判断"驱动是否已装"的语义错位） | pnputil 幂等，重跑代价 < 引入输出解析/注册表查询的本地化风险；实测未构成故障源 |
+| 进程内 SetupAPI 不可被 ctx 中断 | Go 无法中断自己正在执行的系统调用；挂死面已由前置 pnputil 预检收窄，残余风险由 F-5 差分甄别兜底（ghost 可自愈） |
+| 落选 ghost 候选不自动删除 | 无法从外部判定 TAP 归属，删除可能弄坏其他软件——由诊断项 A6/A7 文案引导用户自行处理（见 §5） |
 
-## 6. 修复顺序与批次（执行计划）
+## 5. 后续事项（依赖与待办）
 
-按"数据损失风险 × 死循环解除收益 × 依赖关系"排序，**每批一个提交**，批内测试通过才进下一批：
-
-| 批次 | 内容 | 覆盖缺陷 | 理由 |
-|---|---|---|---|
-| **批次 1** | R-1（多实例甄别认领）+ R-4（改名重试） | D-1、D-4 | 死循环是两个场景的公共根因；R-4 与 R-1 同链路同文件（tap/create.go + adapter.go），一次实施收益最大 |
-| **批次 2** | R-2（认领归属甄别） | D-2 | 防抢卡——唯一可能损伤他软件的路径，独立成批便于重点评审；依赖批次 1 的 `ClaimNewAdapter` 结构 |
-| **批次 3** | R-3（失败分类哨兵 + 文案映射） | D-3 | 把"安装失败"从盲目重试变为可诊断指引；独立于 1/2（错误路径改造，无交叉） |
-| **批次 4** | R-5（90s ctx 贯通） | D-5 | 防杀软挂死互斥；放后是因为签名改造面广（5+ 函数），前置批次改动稳定后做机械性贯通 |
-| **批次 5** | A6/A7/A8 检测项 + A1 文案升级 | 检测 | 依赖 R-1/R-2 落地后的甄别语义；纯 diagnose 层，风险最低 |
-| **批次 6** | 全量回归（20 包 race）+ 出包 + 提交推送 | — | `build\bin\SoGame.exe` 供双机验证 |
-
-预计总工作量 4~5 小时（批次 1 最重，约 1.5 小时含测试）。
-
-## 7. 验收标准（双机可执行）
-
-1. **死循环解除**：人为制造多块 TAP（临时安装两次 tap 实例或保留残留）→ 连接应认领其中一块并成功改名 SoGame-VPN，后续重连直接命中记录（日志无再次 tapinstall）；
-2. **防抢卡**：一块配置了 `10.8.0.x` 的在用 TAP（模拟 OpenVPN）存在时连接 → 认领跳过它，新建专属卡，OpenVPN 卡的 IP/状态不变；
-3. **失败可诊断**：临时移走驱动目录 → 连接报"安装文件缺失…"而非裸重试错误；诊断面板 A 组不出现误报 FAIL；
-4. **挂起保护**：批次 4 后，模拟慢杀软场景（无法真实模拟则以代码审查 ctx 链路为准）——90s 内必有返回，`classicBusy` 不会永久占用；
-5. 诊断面板：A6 对残留 TAP 给 WARN+消解语，A8 对改名丢失场景给 reconnect 一键按钮。
-
-## 8. 风险与不做的事
-
-- **不删除多余 TAP 实例**（含半成品）：删除无法区分归属，可能弄坏其他软件——由 A6/A7 文案引导用户自行处理；
-- **不做驱动存储预检**（D-6）：pnputil 幂等，重跑代价小于引入输出解析的本地化风险；如实记录为"已知未修"；
-- **R-2 从严甄别的副作用**：一块"有 IP 但实际废弃"的 TAP 会被跳过（少认领一块）→ 后果只是多建一块裸卡，可接受；
-- **签名改造风险**（R-5）：`EnsureSoGameAdapter` 增 ctx 会触及 3 个调用点（Connect/诊断 ExecuteFix/其他）——编译器全量检查，风险可控；
-- **上轮拍板问题的默认答案**（审查时可否决）：认领甄别**从严**（见 R-2）；A6 闲置卡"不影响联机"消解语成立（闲置卡确无路由/防火墙联动，判定 WARN 级仅作清理建议）。
-
-## 9. 决策点（审查时确认）
-
-| # | 决策 | 默认方案 | 备选 |
-|---|---|---|---|
-| 1 | 认领甄别是否加 IP 段启发（如识别 OpenVPN 常用段） | 不加，纯从严 | 加白名单可提高认领率，但引入误判抢卡风险 |
-| 2 | 半成品 TAP 是否自动禁用（不删除，仅 disable） | 不动，仅文案 | 禁用降低他软件干扰，但仍是"动别人的设备" |
-| 3 | 批次 3/4 是否合并实施 | 分开（评审粒度） | 合并可省一次回归，但失败分类与超时改造耦合 |
+1. **`feature/wireguard ↔ main` 大合并**（关键路径）：2.3 发布版由此获得全部 TAP 修复。预演 39 处冲突（诊断机制/审计修复 vs tap 演进），合并原则：安全修复（System32/审计/诊断积木）以 wireguard 为基线，tap 模块以 main 为基线；**本文档的 wireguard 旧版（`f0fd34e`，"待审查"状态）与本文冲突时取本文**；
+2. **诊断检测项 A6~A8**（多 TAP 归属/半成品实例/认领错位 + A1 文案升级）：设计见 `DIAGNOSTICS_DESIGN.md` §4.1 扩展预告（该文档在 wireguard 分支），数据源（`IPv4InfoByLuid`/`IsFilterInterface`）已随本次进入 main，**待大合并后实施**；
+3. 实施期间的遗留：`syspath`/`ipaddr.go` 积木已同时存在于两分支（内容一致，大合并时零冲突）。

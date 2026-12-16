@@ -1,21 +1,3 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 SoGame Contributors
-//
-// This file is part of SoGame.
-//
-// SoGame is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// SoGame is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with SoGame. If not, see <https://www.gnu.org/licenses/>.
-
 package platform
 
 import (
@@ -201,17 +183,24 @@ func EnableTapInterface(ifName string) {
 	_ = RestartTapInterface(ifName)
 }
 
-// SetInterfaceMetric 设置网卡的跃点数（优先级），值越小优先级越高
+// SetInterfaceMetric 设置网卡的跃点数（优先级），值越小优先级越高。
+// netsh 走 System32 绝对路径（防 PATH 劫持提权面）并受 30s 预算管控
+//（杀软挂住 netsh 时必须可超时返回，而非无限阻塞连接流程）。
 func SetInterfaceMetric(ifName string, metric int) error {
 	if !IsWindows() {
 		return nil
 	}
 
-	cmd := exec.Command(syspath.System32("netsh.exe"), "interface", "ipv4", "set", "interface",
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, syspath.System32("netsh.exe"), "interface", "ipv4", "set", "interface",
 		ifName, fmt.Sprintf("metric=%d", metric))
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("设置跃点数超时（网络配置命令无响应，请检查安全软件）: %w", ctx.Err())
+		}
 		return fmt.Errorf("设置跃点数失败: %v, %s", err, strings.TrimSpace(string(output)))
 	}
 
@@ -219,11 +208,15 @@ func SetInterfaceMetric(ifName string, metric int) error {
 	return nil
 }
 
-// ConfigureTapInterface 配置 TAP 适配器的 IP 地址和 MTU
+// ConfigureTapInterface 配置 TAP 适配器的 IP 地址和 MTU。
+// 内部 30s 总预算（B-4：netsh 全链路受超时管控 + System32 绝对路径）。
 func ConfigureTapInterface(ifName, ip string) error {
 	if !IsWindows() {
 		return nil
 	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 
 	// 启用适配器
 	if err := nic.SetDeviceStatusByName(ifName, true); err != nil {
@@ -231,7 +224,7 @@ func ConfigureTapInterface(ifName, ip string) error {
 	}
 
 	// 先重置为 DHCP，清除可能残留的 IP 配置
-	resetCmd := exec.Command(syspath.System32("netsh.exe"), "interface", "ip", "set", "address",
+	resetCmd := exec.CommandContext(ctx, syspath.System32("netsh.exe"), "interface", "ip", "set", "address",
 		ifName, "dhcp")
 	resetCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	resetCmd.CombinedOutput()
@@ -241,20 +234,26 @@ func ConfigureTapInterface(ifName, ip string) error {
 	// 设置静态 IP（/24 子网掩码，与 10.10.10.X 地址分配策略匹配）
 	// 使用 /24 而非 /16，因为 Windows TAP 适配器默认使用 /24，
 	// 强制设置 /16 会被系统覆盖回 /24，导致不同第三字节用户无法通信。
-	cmd := exec.Command(syspath.System32("netsh.exe"), "interface", "ip", "set", "address",
+	cmd := exec.CommandContext(ctx, syspath.System32("netsh.exe"), "interface", "ip", "set", "address",
 		ifName, "static", ip, "255.255.255.0")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("配置 TAP IP 超时（网络配置命令无响应，请检查安全软件）: %w", ctx.Err())
+		}
 		return fmt.Errorf("配置 TAP IP 失败: %v, %s", err, strings.TrimSpace(string(output)))
 	}
 
 	// 设置 MTU
-	mtuCmd := exec.Command(syspath.System32("netsh.exe"), "interface", "ipv4", "set", "subinterface",
+	mtuCmd := exec.CommandContext(ctx, syspath.System32("netsh.exe"), "interface", "ipv4", "set", "subinterface",
 		ifName, "mtu=1290", "store=persistent")
 	mtuCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	mtuOutput, mtuErr := mtuCmd.CombinedOutput()
 	if mtuErr != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("设置 MTU 超时（网络配置命令无响应，请检查安全软件）: %w", ctx.Err())
+		}
 		return fmt.Errorf("设置 MTU 失败: %v, %s", mtuErr, strings.TrimSpace(string(mtuOutput)))
 	}
 
@@ -281,9 +280,19 @@ func IsNetworkAdapterReady() bool {
 	return isTapAdapterInstalled()
 }
 
+// adapterSetupTimeout 是安装/驱动类操作的总预算（B-4）：pnputil 等
+// 子进程被安全软件挂住时，流程必须在超时后返回人话错误，而不是无限
+// 阻塞调用方（连接流程/UI）。
+const adapterSetupTimeout = 90 * time.Second
+
 // EnsureSoGameAdapter 确保存在 SoGame 专属 TAP 适配器
-// 如果不存在，则认领同名 TAP 适配器或创建新的
+// 如果不存在，则认领同名 TAP 适配器或创建新的。
+// 内部 90s 预算覆盖驱动安装与设备创建路径（SetupAPI 为进程内调用、
+// 无法被 ctx 中断——已由前置 pnputil 预检收窄挂死面，如实记录）。
 func EnsureSoGameAdapter() (TapInstallStatus, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), adapterSetupTimeout)
+	defer cancel()
+
 	resolved, resolveErr := tapadapter.ResolveKnownAdapter(SoGameAdapterName)
 	if resolveErr != nil {
 		logger.Warnf("解析已知 TAP 适配器失败，将继续使用旧流程: %v", resolveErr)
@@ -347,7 +356,7 @@ func EnsureSoGameAdapter() (TapInstallStatus, error) {
 
 	// 尝试2：如果没有 TAP 驱动，先安装驱动
 	if !isTapDriverInstalled() {
-		status, err := installTapDriver()
+		status, err := installTapDriver(ctx)
 		if err != nil {
 			return status, err
 		}
@@ -357,8 +366,13 @@ func EnsureSoGameAdapter() (TapInstallStatus, error) {
 	return createSoGameAdapter()
 }
 
-// installTapDriver 安装 TAP 驱动到系统驱动存储
-func installTapDriver() (TapInstallStatus, error) {
+// installTapDriver 安装 TAP 驱动到系统驱动存储。
+// 内部 90s 预算（B-4：pnputil 受超时管控——杀软挂住驱动安装时必须可
+// 超时返回，否则连接流程被无限阻塞）+ System32 绝对路径（防 PATH 劫持）。
+// 失败经 tapadapter 三哨兵分类（B-3）：文件缺失/签名拒绝不盲目 /force
+// 重试（对它们重试毫无价值——/force 的适用场景是同版驱动覆盖冲突），
+// 哨兵错误文本自带人话解决方法。
+func installTapDriver(ctx context.Context) (TapInstallStatus, error) {
 	exePath, err := os.Executable()
 	if err != nil {
 		return TapInstallFailed, fmt.Errorf("failed to get executable path: %w", err)
@@ -368,33 +382,40 @@ func installTapDriver() (TapInstallStatus, error) {
 
 	tapDir, err := tapadapter.FindDriverDir(baseDir, wd)
 	if err != nil {
-		return TapInstallFailed, err
+		// 驱动目录不存在：文件缺失形态，直接给哨兵（不重试）。
+		return TapInstallFailed, fmt.Errorf("%w: %v", tapadapter.ErrDriverFilesMissing, err)
 	}
 
 	logger.Infof("正在安装 TAP 驱动，驱动目录: %s", tapDir)
 
-	infPath := filepath.Join(tapDir, "OemWin2k.inf")
+	infPath := filepath.Join(tapDir, "OemVista.inf")
 
 	logger.Infof("  添加 TAP 驱动到驱动存储...")
-	pnputilCmd := exec.Command(syspath.System32("pnputil.exe"), "/add-driver", infPath, "/install")
+	pnputilCmd := exec.CommandContext(ctx, syspath.System32("pnputil.exe"), "/add-driver", infPath, "/install")
 	pnputilCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	pnputilOutput, pnputilErr := pnputilCmd.CombinedOutput()
 	if pnputilErr != nil {
+		if ctx.Err() != nil {
+			return TapInstallFailed, fmt.Errorf("安装 TAP 驱动超时（安全软件可能在扫描驱动文件，请稍后重试或将其加入信任区）: %w", ctx.Err())
+		}
+		// 先分类：文件缺失/签名拒绝直接返回（/force 重试对它们无意义）。
+		if classified := tapadapter.ClassifyDriverInstallError(pnputilErr, string(pnputilOutput)); classified != tapadapter.ErrDriverInstallBlocked {
+			return TapInstallFailed, fmt.Errorf("%w（原始输出: %s）", classified, strings.TrimSpace(string(pnputilOutput)))
+		}
 		logger.Warnf("  pnputil /add-driver 失败: %v, 输出: %s", pnputilErr, strings.TrimSpace(string(pnputilOutput)))
 		logger.Infof("  重试: 使用 /force 标志...")
-		pnputilCmd2 := exec.Command(syspath.System32("pnputil.exe"), "/add-driver", infPath, "/install", "/force")
+		pnputilCmd2 := exec.CommandContext(ctx, syspath.System32("pnputil.exe"), "/add-driver", infPath, "/install", "/force")
 		pnputilCmd2.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		pnputilOutput2, pnputilErr2 := pnputilCmd2.CombinedOutput()
 		if pnputilErr2 != nil {
-			return TapInstallFailed, fmt.Errorf("添加 TAP 驱动到驱动存储失败: %v, 输出: %s; /force 重试失败: %v, 输出: %s",
-				pnputilErr,
-				strings.TrimSpace(string(pnputilOutput)),
-				pnputilErr2,
-				strings.TrimSpace(string(pnputilOutput2)),
-			)
-		} else {
-			logger.Infof("  pnputil /add-driver /force 成功")
+			if ctx.Err() != nil {
+				return TapInstallFailed, fmt.Errorf("安装 TAP 驱动超时（安全软件可能在扫描驱动文件，请稍后重试或将其加入信任区）: %w", ctx.Err())
+			}
+			return TapInstallFailed, fmt.Errorf("%w（原始输出: %s）",
+				tapadapter.ClassifyDriverInstallError(pnputilErr2, string(pnputilOutput2)),
+				strings.TrimSpace(string(pnputilOutput2)))
 		}
+		logger.Infof("  pnputil /add-driver /force 成功")
 	} else {
 		logger.Infof("  pnputil /add-driver 成功")
 	}
@@ -402,42 +423,18 @@ func installTapDriver() (TapInstallStatus, error) {
 	return TapInstallSuccess, nil
 }
 
-// createSoGameAdapter 创建 TAP 适配器实例并重命名为 SoGame-VPN
+// createSoGameAdapter 通过 SetupAPI 创建 TAP 适配器实例并重命名为 SoGame-VPN
 func createSoGameAdapter() (TapInstallStatus, error) {
-	exePath, err := os.Executable()
-	if err != nil {
-		return TapInstallFailed, fmt.Errorf("failed to get executable path: %w", err)
-	}
-	baseDir := filepath.Dir(exePath)
-	wd, _ := os.Getwd()
-
-	tapDir, err := tapadapter.FindDriverDir(baseDir, wd)
-	if err != nil {
-		return TapInstallFailed, err
-	}
-
-	infPath := filepath.Join(tapDir, "OemWin2k.inf")
-
-	tapinstallPath, err := tapadapter.FindTapinstall(tapDir)
-	if err != nil {
-		return TapInstallFailed, err
-	}
-
-	logger.Infof("  创建 TAP 适配器实例: %s", tapinstallPath)
+	logger.Infof("  通过 SetupAPI 创建 TAP 适配器实例")
 	before, err := tapadapter.ListWindowsAdapters()
 	if err != nil {
 		return TapInstallFailed, fmt.Errorf("获取 TAP 安装前快照失败: %w", err)
 	}
 
-	installCmd := exec.Command(tapinstallPath, "install", infPath, "tap0901")
-	installCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	installOutput, installErr := installCmd.CombinedOutput()
+	if err := tapadapter.CreateAdapterViaSetupAPI(); err != nil {
+		logger.Warnf("  SetupAPI 创建 TAP 适配器失败: %v", err)
 
-	if installErr != nil {
-		outputStr := strings.TrimSpace(string(installOutput))
-		logger.Warnf("  tapinstall install 失败: %v, 输出: %s", installErr, outputStr)
-
-		logger.Infof("  重试 tapinstall install...")
+		logger.Infof("  重试 SetupAPI 创建...")
 		time.Sleep(2 * time.Second)
 
 		// 重新采集 before 快照：第一次安装可能已创建半成品实例，
@@ -447,18 +444,13 @@ func createSoGameAdapter() (TapInstallStatus, error) {
 			return TapInstallFailed, fmt.Errorf("获取 TAP 重试前快照失败: %w", err)
 		}
 
-		installCmd2 := exec.Command(tapinstallPath, "install", infPath, "tap0901")
-		installCmd2.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		installOutput2, installErr2 := installCmd2.CombinedOutput()
-
-		if installErr2 != nil {
-			outputStr2 := strings.TrimSpace(string(installOutput2))
-			return TapInstallFailed, fmt.Errorf("TAP 适配器安装失败: %v\n输出: %s", installErr2, outputStr2)
+		if err := tapadapter.CreateAdapterViaSetupAPI(); err != nil {
+			return TapInstallFailed, fmt.Errorf("TAP 适配器安装失败: %w", err)
 		}
 	}
 
-	// before 是 tapinstall 之前已有的 TAP-Windows 集合。等待时间按 before 数量计算，
-	// 目的是让 Windows 完成本轮 tapinstall 引发的全局 TAP 刷新，再采集 after 快照。
+	// before 是安装之前已有的 TAP-Windows 集合。等待时间按 before 数量计算，
+	// 目的是让 Windows 完成本轮安装引发的全局 TAP 刷新，再采集 after 快照。
 	// 这样 FindNewWindowsAdapter 更可能拿到稳定的新实例，避免误选尚不可改名的临时接口。
 	wait := tapCreateBaseWait + time.Duration(len(before))*tapCreateWaitPerExistingAdapter
 	logger.Infof("  等待 TAP 设备刷新稳定: %s (当前 TAP 数=%d)", wait, len(before))
@@ -469,18 +461,19 @@ func createSoGameAdapter() (TapInstallStatus, error) {
 		return TapInstallFailed, fmt.Errorf("获取 TAP 安装后快照失败: %w", err)
 	}
 
-	created, err := tapadapter.FindNewWindowsAdapter(before, after)
+	// F-5：差分候选（1 个或多个）交由认领甄别——ghost 残留场景下
+	// 多候选不再终止流程，而是按稳定性排序逐块认领（详见 ClaimNewAdapter）。
+	candidates, err := tapadapter.FindNewWindowsAdapter(before, after)
 	if err != nil {
 		return TapInstallFailed, err
 	}
 
-	logger.Infof("  新建 TAP 适配器: %s (LUID=%d)", created.FriendlyName, created.Luid)
-
-	if err := tapadapter.RenameAdapter(created.Luid, SoGameAdapterName); err != nil {
-		return TapInstallFailed, fmt.Errorf("重命名新建 TAP 适配器失败: %w", err)
+	created, err := tapadapter.ClaimNewAdapter(candidates, SoGameAdapterName, 10*time.Second)
+	if err != nil {
+		return TapInstallFailed, fmt.Errorf("认领新建 TAP 适配器失败: %w", err)
 	}
 
-	logger.Infof("  TAP 适配器已重命名为 '%s'", SoGameAdapterName)
+	logger.Infof("  新建 TAP 适配器已认领: %s (LUID=%d)", created.FriendlyName, created.Luid)
 
 	if err := RestartTapInterface(SoGameAdapterName); err != nil {
 		return TapInstallFailed, fmt.Errorf("重启 SoGame 专属适配器失败: %w", err)

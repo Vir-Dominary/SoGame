@@ -74,6 +74,7 @@ UninstallDisplayName={#MyAppName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ShowLanguageDialog=no
+CloseApplications=force
 
 [Languages]
 Name: "chinese"; MessagesFile: "compiler:Default.isl"
@@ -93,11 +94,12 @@ chinese.ConfirmUninstall=确定要卸载 {#MyAppName} 吗？
 Source: "..\build\bin\SoGame.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; 经典模式：n2n edge（应用按 exe 目录 / bin 子目录查找）
 Source: "..\bin\edge.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
-; 经典模式：TAP 网卡驱动（应用运行时从 {app}\installer\tap 加载并提权安装）
-Source: "tap\OemWin2k.inf"; DestDir: "{app}\installer\tap"; Flags: ignoreversion
-Source: "tap\tap0901.cat"; DestDir: "{app}\installer\tap"; Flags: ignoreversion
-Source: "tap\tap0901.sys"; DestDir: "{app}\installer\tap"; Flags: ignoreversion
-Source: "tap\tapinstall.exe"; DestDir: "{app}\installer\tap"; Flags: ignoreversion
+; 经典模式：TAP 网卡驱动（应用运行时从 {app}\tap\amd64 加载并安装——
+; 路径约定与 internal/tap/assets.go 的 FindDriverDir 一致；
+; SetupAPI 进程内创建方案不再分发 tapinstall.exe）
+Source: "tap\amd64\OemVista.inf"; DestDir: "{app}\tap\amd64"; Flags: ignoreversion
+Source: "tap\amd64\tap0901.cat"; DestDir: "{app}\tap\amd64"; Flags: ignoreversion
+Source: "tap\amd64\tap0901.sys"; DestDir: "{app}\tap\amd64"; Flags: ignoreversion
 ; 极速模式：sogame-helper 提权助手（应用运行时与 exe 同级目录查找并 UAC 调用）
 Source: "..\build\bin\sogame-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; 极速模式：官方 NetBird MSI（应用运行时与 exe 同级目录查找）。
@@ -113,6 +115,7 @@ Source: "..\THIRD_PARTY_LICENSES\*"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flag
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; GroupDescription: "附加任务:"
+Name: "runafterinstall"; Description: "安装完成后启动 {#MyAppName}"; GroupDescription: "附加任务:"; Flags: checkedonce
 
 [Run]
 ; 安装完成后静默安装 NetBird 网络组件（极速模式的内建依赖，
@@ -122,6 +125,8 @@ Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; GroupDescripti
 ; （运行时 EnsureDaemonReady 兜底，见 docs/DAEMON_AUTO_SETUP_DESIGN.md）；
 ; 失败时经 AfterInstall 读取 result 文件向用户提示（不再完全静默）。
 Filename: "{app}\sogame-helper.exe"; Parameters: "--action install --artifact ""{app}\{#NetBirdMSI}"" --log ""{commonappdata}\SoGame\netbird-install.log"" --result ""{commonappdata}\SoGame\netbird-install.result"""; Flags: runhidden waituntilterminated; StatusMsg: "正在安装网络组件..."; AfterInstall: ReportNetBirdSetupResult
+; 安装完成后按需启动主程序（runafterinstall 任务勾选时）
+Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Tasks: runafterinstall; Flags: nowait postinstall skipifsilent
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -161,6 +166,25 @@ begin
   end;
 end;
 
+// 实际开始安装文件前关闭正在运行的 SoGame，避免文件被占用导致安装失败。
+// 使用 CurStepChanged 而非 PrepareToInstall，因为后者在 Inno Setup 6.x
+// 中签名变为 4 个参数(var Name, var TmpIsmpPath, var TmpDownloadPath,
+// var RestartAfterInstall)，跨版本兼容性差。
+// CurStepChanged 的签名在 Inno Setup 5/6 中保持一致。
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if CurStep = ssInstall then
+  begin
+    // 系统程序绝对路径红线（与卸载器 netsh 同理）：Inno 的 Exec 对裸名做
+    // CreateProcess 完整搜索（含当前目录），安装器运行于 TEMP 随机目录，
+    // 同用户进程可预置 taskkill.exe 借管理员安装提权执行。
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM SoGame.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+end;
+
+// 卸载时询问是否删除用户配置和密钥
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ResultCode: Integer;

@@ -57,6 +57,10 @@ type Config struct {
 	// 极速模式（express）配置：基于 netbird 实现
 	RoomAPIURL     string `yaml:"room_api_url,omitempty"` // Room API 服务地址；空 = 跟随内置默认 DefaultRoomAPIURL
 	ExpressNickname string `yaml:"express_nickname"`      // 极速模式下的展示昵称
+
+	// TapUpgradeDismissedVer 记录用户选择"不再提示"时随程序分发的 TAP 驱动版本。
+	// 当随程序分发的版本变化（程序升级）时，会重新触发升级提示。
+	TapUpgradeDismissedVer string `yaml:"tap_upgrade_dismissed_ver,omitempty"`
 }
 
 // encryptor 全局加密器（惰性初始化，见 getEncryptor）。

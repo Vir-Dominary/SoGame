@@ -1,21 +1,3 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 SoGame Contributors
-//
-// This file is part of SoGame.
-//
-// SoGame is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// SoGame is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with SoGame. If not, see <https://www.gnu.org/licenses/>.
-
 //go:build windows
 
 package nic
@@ -70,14 +52,17 @@ func listFromTable(match func(name string) bool) ([]Info, error) {
 	}
 	defer windows.FreeMibTable(unsafe.Pointer(table))
 
+	if table.NumEntries == 0 {
+		return nil, nil
+	}
+
 	var list []Info
-	rowSize := unsafe.Sizeof(windows.MibIfRow2{})
-	base := uintptr(unsafe.Pointer(&table.Table[0]))
-	for i := uint32(0); i < table.NumEntries; i++ {
-		// go vet 会报 "possible misuse of unsafe.Pointer"，这是误报：
-		// table 由 defer FreeMibTable 保证在整个循环期间存活，行遍历是
-		// x/sys/windows 枚举 MIB 表的惯用模式。
-		row := (*windows.MibIfRow2)(unsafe.Pointer(base + uintptr(i)*rowSize))
+	// table.Table 声明为 [1]MibIfRow2，但 Windows API 实际按 NumEntries 分配了
+	// 连续内存。用 unsafe.Slice 将其重新解释为长度 NumEntries 的切片，避免手写
+	// 指针算术（go vet 会将 uintptr 与 unsafe.Pointer 之间的转换标记为误用）。
+	rows := unsafe.Slice((*windows.MibIfRow2)(unsafe.Pointer(&table.Table[0])), table.NumEntries)
+	for i := range rows {
+		row := &rows[i]
 		name := aliasName(row)
 		if name == "" || isFilterLayer(name) || !match(name) {
 			continue
@@ -88,6 +73,9 @@ func listFromTable(match func(name string) bool) ([]Info, error) {
 			Luid:         row.InterfaceLuid,
 			AdminStatus:  row.AdminStatus,
 			OperStatus:   row.OperStatus,
+			// InterfaceAndOperStatusFlags bit 1 = FilterInterface：
+			// 标记该接口是否为 NDIS 过滤 miniport（cFosSpeed、Lightweight Filter 等）。
+			IsFilterInterface: row.InterfaceAndOperStatusFlags&0x02 != 0,
 		})
 	}
 	return list, nil
@@ -102,12 +90,16 @@ func aliasName(row *windows.MibIfRow2) string {
 }
 
 func isFilterLayer(name string) bool {
+	// 使用大小写不敏感匹配：Windows 实际使用 "Lightweight Filter"（小写 w），
+	// 而非 "LightWeight Filter"（大写 W），若区分大小写会导致过滤适配器漏网，
+	// 进而被误选为 TAP 重命名目标。
+	lower := strings.ToLower(name)
 	markers := []string{
-		"-Npcap", "-QoS Packet", "-Leigod", "LightWeight Filter",
-		"-WFP ", "WiFi Filter Driver", "Virtual Switch Extension",
+		"-npcap", "-qos packet", "-leigod", "lightweight filter",
+		"-wfp ", "wifi filter driver", "virtual switch extension",
 	}
 	for _, m := range markers {
-		if strings.Contains(name, m) {
+		if strings.Contains(lower, m) {
 			return true
 		}
 	}
