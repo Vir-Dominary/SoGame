@@ -111,6 +111,11 @@ func FindRenameCandidate(newName string) (*nic.Info, error) {
 // 或未来出现的新过滤驱动）锁定名称的适配器：HrRenameConnection 对被锁定的适配器会返回
 // "Incorrect function"，此时自动跳到下一个候选继续尝试。
 //
+// 认领前做归属甄别（ownership.go）：持有非游戏网段 IPv4 地址的适配器
+// 视为其他软件（OpenVPN/加速器）正在使用，跳过——认领会把对方在用的
+// 网卡改名并接管配置，对方软件随即故障，且卸载对方软件时会连带删除
+// 被误认领的网卡。
+//
 // 过滤 miniport（IsFilterInterface=true）会被直接跳过，不参与改名尝试。
 func RenameCandidate(newName string, timeout time.Duration) (*nic.Info, error) {
 	target := strings.TrimSpace(newName)
@@ -138,6 +143,11 @@ func RenameCandidate(newName string, timeout time.Duration) (*nic.Info, error) {
 		if !IsWindowsDescription(info.Description) {
 			continue
 		}
+		// 归属甄别（B-2）：其他软件在用/无法判定的适配器跳过。
+		if shouldSkipForOwnership(info) {
+			skipped = append(skipped, info.FriendlyName+"(归属跳过)")
+			continue
+		}
 		// 尝试重命名：失败可能是适配器被过滤驱动锁定，也可能是适配器刚创建尚未完成 PnP 初始化。
 		// 对 "Incorrect function" 错误进行重试，等待 PnP 初始化完成后再试。
 		if err := renameWithRetry(info.Luid, target, 3, 2*time.Second); err != nil {
@@ -147,9 +157,14 @@ func RenameCandidate(newName string, timeout time.Duration) (*nic.Info, error) {
 		}
 		// 验证改名已生效
 		if err := waitFriendlyName(target, timeout); err != nil {
-			// 验证超时：尝试改回原名，避免留下被改名但未验证的适配器
-			_ = nic.RenameConnection(info.Luid, info.FriendlyName)
-			logger.Warnf("验证 TAP 适配器 %q 改名超时，已改回原名", info.FriendlyName)
+			// 验证超时：尝试改回原名，避免留下被改名但未验证的适配器。
+			// 回滚失败只记录（B-6）——适配器此时处于中间名状态，
+			// 下次连接的认领/重建流程可收敛，静默丢弃证据不可取。
+			if rollbackErr := renameConnection(info.Luid, info.FriendlyName); rollbackErr != nil {
+				logger.Warnf("验证 TAP 适配器 %q 改名超时且回滚失败（%v）：适配器暂处于中间名状态，下次连接将重新收敛", info.FriendlyName, rollbackErr)
+			} else {
+				logger.Warnf("验证 TAP 适配器 %q 改名超时，已改回原名", info.FriendlyName)
+			}
 			skipped = append(skipped, info.FriendlyName+"(验证超时)")
 			continue
 		}
@@ -171,7 +186,7 @@ func RenameCandidate(newName string, timeout time.Duration) (*nic.Info, error) {
 func renameWithRetry(luid uint64, name string, maxRetries int, delay time.Duration) error {
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		lastErr = nic.RenameConnection(luid, name)
+		lastErr = renameConnection(luid, name)
 		if lastErr == nil {
 			return nil
 		}
@@ -195,7 +210,7 @@ func waitFriendlyName(name string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for {
-		if _, err := nic.FindByFriendlyName(name); err == nil {
+		if _, err := findByFriendlyName(name); err == nil {
 			return nil
 		} else {
 			lastErr = err
@@ -206,3 +221,9 @@ func waitFriendlyName(name string, timeout time.Duration) error {
 		time.Sleep(200 * time.Millisecond)
 	}
 }
+
+// 注入点（F-5 认领链路可测性）：ClaimNewAdapter/RenameCandidate/
+// renameWithRetry 经包级变量调用底层改名（findByFriendlyName 已在
+// resolve.go 注入，此处不重复声明）；测试可替换为替身（生产恒为
+// nic 真实实现）。
+var renameConnection = nic.RenameConnection
