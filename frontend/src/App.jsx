@@ -300,6 +300,20 @@ function App() {
   }
 
   const handlePluginAction = async (pluginId, actionId) => {
+    // 知情确认（首次）：本项目首次引入"修改第三方进程内存"类别——注入将
+    // 向文明6 进程加载辅助 DLL 并打 2 字节引擎热补丁（修复原版同样存在的
+    // 4 人加入卡死/掉线卡死引擎缺陷）；解除注入自动还原，不改磁盘文件。
+    const consentKey = `sogame-inject-consent-${pluginId}`
+    if (actionId === 'activate' && !localStorage.getItem(consentKey)) {
+      const agreed = window.confirm(
+        '即将注入文明6：向游戏进程加载辅助 DLL，并在游戏引擎内打 2 字节热补丁，' +
+        '用于修复游戏原版存在的联机缺陷（4 人以上加入卡死、玩家掉线后整局卡死）。\n\n' +
+        '· 不修改游戏磁盘文件；解除注入后引擎字节自动还原\n' +
+        '· 注入器可能被 Windows Defender 误报，若被拦截请暂时关闭实时防护\n\n是否继续？'
+      )
+      if (!agreed) return
+      localStorage.setItem(consentKey, '1')
+    }
     setActionLoading(prev => ({ ...prev, [pluginId]: actionId }))
     try {
       await PluginAction(pluginId, actionId)
