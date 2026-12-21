@@ -90,6 +90,22 @@ foreach ($item in $src) {
     }
 }
 
+# 拷贝文明6 插件运行时（bin\civ6 → build\bin\civ6）：
+# 存在才拷贝——civ6 运行时只随 feature/civ6-injciv6 分支分发，主线分支
+# 无此目录不受影响；安装包 iss 引用 build\bin\civ6\*，缺失时 ISCC 侧
+# 会硬失败（发布链自守）。运行时完整性由插件侧 VerifyRuntime 在注入前
+# 校验（internal/plugins/civ6/manifest.go 的 SHA256 清单）。
+$civ6Runtime = "$binDir/civ6"
+if (Test-Path $civ6Runtime) {
+    $civ6Dest = "$dest/civ6"
+    New-Item -ItemType Directory -Path $civ6Dest -Force | Out-Null
+    Copy-Item "$civ6Runtime/*" $civ6Dest -Recurse -Force
+    $civ6Files = (Get-ChildItem $civ6Dest -File | Measure-Object).Count
+    Write-Host ("  civ6\ ({0} files)         -> build\bin\civ6\" -f $civ6Files) -ForegroundColor Green
+} else {
+    Write-Host "  跳过 civ6 运行时（bin\civ6 不存在——主线分支无此插件）" -ForegroundColor Yellow
+}
+
 # 下载 NetBird MSI（从 netbird-release.json 读取 URL 和 SHA256）
 $releaseJson = Get-Content -Raw -LiteralPath "$root/internal/releasebuild/netbird-release.json" | ConvertFrom-Json
 $msiUrl = $releaseJson.windowsX64.url
