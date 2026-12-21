@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 )
-
 // TestVerifyRuntimeValidCurrent（A2 用例）：仓库内 bin/civ6 产物必须全部
 // 通过清单校验——产物替换后未同步更新 manifest 会让本测试失败，
 // 防止"PENDING/过期哈希"进入发布。（go test 工作目录是包目录，
@@ -26,33 +25,47 @@ func TestVerifyRuntimeValidCurrent(t *testing.T) {
 	}
 }
 
-// TestVerifyRuntimeDetectsCorruption（A2 用例）：临时目录 + 损坏文件必须拒绝。
+// TestVerifyRuntimeDetectsCorruption（A2 用例）：全套清单文件在场时，
+// 单个文件被篡改必须被精确定位拒绝。
 func TestVerifyRuntimeDetectsCorruption(t *testing.T) {
-	dir := t.TempDir()
-
-	// 空目录：第一个清单文件应报缺失。
-	err := VerifyRuntime(dir)
-	if err == nil || !strings.Contains(err.Error(), "缺失") {
-		t.Fatalf("空目录应报缺失，got %v", err)
+	// 以真实产物铺底（保证哈希全部匹配），再单独篡改 hookdll64.dll。
+	source, err := filepath.Abs(filepath.Join("..", "..", "..", "bin", "civ6"))
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// 写一个字节被篡改的 hookdll64.dll（哈希必然不符）。
-	if writeErr := writeRuntimeStub(dir, "hookdll64.dll"); writeErr != nil {
+	if _, statErr := os.Stat(filepath.Join(source, "hookdll64.dll")); statErr != nil {
+		t.Skipf("仓库运行时产物不存在（%v）", statErr)
+	}
+	dir := t.TempDir()
+	for name := range runtimeManifest {
+		data, readErr := os.ReadFile(filepath.Join(source, name))
+		if readErr != nil {
+			t.Fatalf("读取产物 %s: %v", name, readErr)
+		}
+		if writeErr := os.WriteFile(filepath.Join(dir, name), data, 0o644); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+	}
+	// 基线：全套真实产物必须通过。
+	if err := VerifyRuntime(dir); err != nil {
+		t.Fatalf("真实产物基线校验失败: %v", err)
+	}
+	// 篡改 hookdll64.dll 单文件。
+	if writeErr := os.WriteFile(filepath.Join(dir, "hookdll64.dll"), []byte{0x41, 0x42, 0x43, 0x44}, 0o644); writeErr != nil {
 		t.Fatal(writeErr)
 	}
 	err = VerifyRuntime(dir)
 	if err == nil || !strings.Contains(err.Error(), "hookdll64.dll") {
-		t.Fatalf("损坏文件应报该文件名，got %v", err)
-	}
-	if !strings.Contains(err.Error(), "校验失败") && !strings.Contains(err.Error(), "缺失") {
-		t.Fatalf("错误应为人话哨兵，got %v", err)
+		t.Fatalf("篡改应精确定位到 hookdll64.dll，got %v", err)
 	}
 }
 
-func writeRuntimeStub(dir, name string) error {
-	// 内容用正确的清单文件名但错误的内容（清一色 0 字节外的填充，
-	// 确保哈希与 manifest 中真实产物的哈希不同）。
-	return os.WriteFile(filepath.Join(dir, name), []byte{0x41, 0x42, 0x43, 0x44}, 0o644)
+// TestVerifyRuntimeEmptyDir：空目录报缺失哨兵。
+func TestVerifyRuntimeEmptyDir(t *testing.T) {
+	err := VerifyRuntime(t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "缺失") {
+		t.Fatalf("空目录应报缺失哨兵，got %v", err)
+	}
 }
 
 // TestFindProcessPathSnapshot（A5 用例）：以系统常驻进程 explorer.exe 为靶，

@@ -1,3 +1,5 @@
+//go:build windows
+
 package civ6
 
 import (
@@ -5,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
+	"time"
 
 	"sogame/internal/logger"
 	"sogame/internal/plugin"
@@ -13,12 +17,11 @@ import (
 
 const PluginID = "civ6.injciv6"
 
-const configFileName = "injciv6-config.txt"
-
 // Plugin 将 injciv6 集成封装为 SoGame 插件。
 type Plugin struct {
-	gamePath string // 已检测到的文明6安装目录
-	injected bool   // 是否已注入
+	gamePath    string // 已检测到的文明6安装目录
+	injected    bool   // 是否已注入
+	patchStatus uint32 // 注入后从 DLL 日志增量解析出的引擎补丁状态位（0 = 未知）
 }
 
 func New() *Plugin {
@@ -27,27 +30,29 @@ func New() *Plugin {
 
 func (p *Plugin) Meta() plugin.Meta {
 	return plugin.Meta{
-		ID:            PluginID,
-		Name:          "文明6 联机",
-		Description:   "通过 injciv6 将游戏局域网发现改为基于 IP 的单播",
-		Game:          "Civilization VI",
-		RuntimeDir:    "bin/civ6",
+		ID:          PluginID,
+		Name:        "文明6 联机",
+		Description: "通过 injciv6 修复文明6 引擎联机缺陷（4 人加入卡死/掉线卡死），并将局域网发现改为基于 IP 的单播",
+		Game:        "Civilization VI",
+		RuntimeDir:  "bin/civ6",
 		RequiresAdmin: true,
 	}
 }
 
+// runtimeReadyFn 是就绪检查的注入点（测试替身用；生产恒为 RuntimeReady）。
+var runtimeReadyFn = RuntimeReady
+
 func (p *Plugin) Ready() bool {
-	return RuntimeReady()
+	return runtimeReadyFn()
 }
 
+// CanActivate 双角色判定（§4.2 行为变更：房主不再排除——Bug 1 的
+// 待连队列在房主进程内，房主不注入则第 4+ 名玩家加入永久卡死）。
 func (p *Plugin) CanActivate(session plugin.Session) (bool, string) {
 	if !session.Connected {
 		return false, "请先连接房间"
 	}
-	if session.IsHost {
-		return false, "房主无需注入，请直接在游戏内创建局域网房间"
-	}
-	if session.HostIP == "" {
+	if !session.IsHost && session.HostIP == "" {
 		return false, "邀请码缺少房主 IP"
 	}
 	if !p.Ready() {
@@ -85,15 +90,6 @@ func (p *Plugin) Status(session plugin.Session) plugin.Status {
 		}
 	}
 
-	if session.IsHost {
-		return plugin.Status{
-			State:   plugin.StateReady,
-			Message: "你是房主，在游戏内创建局域网房间即可，无需注入",
-			Details: details,
-			Actions: p.actions(false, false),
-		}
-	}
-
 	canActivate, reason := p.CanActivate(session)
 	if !canActivate {
 		return plugin.Status{
@@ -104,26 +100,50 @@ func (p *Plugin) Status(session plugin.Session) plugin.Status {
 		}
 	}
 
-	// 已注入状态：显示解除注入按钮（若游戏已关闭则自动重置）
+	// 已注入状态：显示补丁状态（游戏关闭则自动重置）。
 	if p.injected {
-		if findProcessPath("CivilizationVI.exe") == "" {
-			p.injected = false
-		} else {
+		if _, _, _, gameErr := findGameProcess(); gameErr == nil {
+			message := fmt.Sprintf("已注入（%s）", roleLabel(session.IsHost))
+			if summary := DescribePatchStatus(p.patchStatus); p.patchStatus != 0 {
+				message = fmt.Sprintf("已注入（%s）· %s", roleLabel(session.IsHost), summary)
+			}
+			if session.IsHost {
+				message += "；在游戏内创建局域网房间即可"
+			} else {
+				message += fmt.Sprintf("；目标房主 %s", session.HostIP)
+			}
 			return plugin.Status{
 				State:   plugin.StateActive,
-				Message: fmt.Sprintf("已注入，目标房主 %s", session.HostIP),
+				Message: message,
 				Details: details,
 				Actions: p.actions(false, true),
 			}
 		}
+		// 游戏已关闭：注入状态自动重置。
+		p.injected = false
+		p.patchStatus = 0
 	}
 
+	message := "可注入"
+	if session.IsHost {
+		message = "可注入（启用防卡死引擎补丁——4 人以上联机房主必须注入）"
+	} else {
+		message = fmt.Sprintf("%s，目标房主 %s", message, session.HostIP)
+	}
 	return plugin.Status{
 		State:   plugin.StateReady,
-		Message: fmt.Sprintf("可注入，目标房主 %s", session.HostIP),
+		Message: message,
 		Details: details,
 		Actions: p.actions(true, false),
 	}
+}
+
+// roleLabel 注入角色的用户向名称。
+func roleLabel(isHost bool) string {
+	if isHost {
+		return "房主"
+	}
+	return "客机"
 }
 
 func (p *Plugin) actions(activateEnabled, deactivateEnabled bool) []plugin.Action {
@@ -145,52 +165,89 @@ func (p *Plugin) ExecuteAction(actionID string, session plugin.Session) error {
 	}
 }
 
-// activate 写入 injciv6 配置文件并运行注入工具。
+// activate 校验运行时 → 写 json 配置 → 注入 → 读取补丁状态。
 func (p *Plugin) activate(session plugin.Session) error {
-	gamePath, err := p.findGamePath()
-	if err != nil {
-		return fmt.Errorf("无法定位游戏目录: %w", err)
+	// 前置校验按安全顺序：房间语义 → 运行时完整性 → 游戏进程。
+	canActivate, reason := p.CanActivate(session)
+	if !canActivate {
+		return fmt.Errorf("%s", reason)
 	}
-
-	configPath := filepath.Join(gamePath, configFileName)
-	content := session.HostIP + "\n"
-
-	logger.Infof("[civ6] 写入配置文件 %s → %s", configPath, session.HostIP)
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
-		return fmt.Errorf("写入配置文件失败: %w", err)
-	}
-
 	runtimeDir, err := FindRuntimeDir()
 	if err != nil {
 		return fmt.Errorf("找不到 injciv6 运行时: %w", err)
 	}
+	if err := VerifyRuntime(runtimeDir); err != nil {
+		return err // 人话哨兵（缺失/损坏/版本不符）
+	}
+
+	pid, _, gameName, err := findGameProcess()
+	if err != nil {
+		return err // "未检测到文明6 进程，请先启动游戏"
+	}
+	gamePath := filepath.Dir(mustProcessPath(pid, gameName))
+
+	// 记录注入前日志 offset：补丁状态只从"本次注入新增"的日志行解析
+	//（历史行属于上一次注入，混入会把已还原的补丁误报为生效）。
+	logOffset := int64(0)
+	if info, statErr := os.Stat(filepath.Join(gamePath, logFileName)); statErr == nil {
+		logOffset = info.Size()
+	}
+
+	config := BuildRuntimeConfig(session.HostIP, session.IsHost)
+	configPath, err := writeRuntimeConfig(gamePath, config)
+	if err != nil {
+		return err
+	}
+	logger.Infof("[civ6] 写入配置 %s（role=%s host=%q）", configPath, roleLabel(session.IsHost), config.HostAddress)
 
 	exePath := filepath.Join(runtimeDir, Injciv6Exe)
 	logger.Infof("[civ6] 运行注入工具: %s", exePath)
-
 	cmd := exec.Command(exePath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if output, err := cmd.CombinedOutput(); err != nil {
-		logger.Errorf("[civ6] 注入失败: %v\n%s", err, string(output))
-		return fmt.Errorf("注入失败: %w\n%s", err, string(output))
+	output, injectErr := cmd.CombinedOutput()
+	if injectErr != nil {
+		logger.Errorf("[civ6] 注入失败: %v\n%s", injectErr, string(output))
+		return classifyInjectorError(injectErr, string(output))
+	}
+	logger.Infof("[civ6] 注入成功")
+
+	// 注入后轮询日志增量解析补丁状态（DLL 初始化 + 签名扫描需数秒）。
+	// 结果缓存在插件内供 Status 显示；解析不到保持 0（面板显示"状态未知"）。
+	p.patchStatus = 0
+	for attempt := 0; attempt < 4; attempt++ {
+		time.Sleep(2 * time.Second)
+		increment, _, readErr := readLogIncrement(gamePath, logOffset)
+		if readErr != nil {
+			logger.Warnf("[civ6] 读取注入日志失败: %v", readErr)
+			break
+		}
+		p.patchStatus = parsePatchStatus(increment)
+		if p.patchStatus&(patchNetIntroApplied|patchNetIntroNomatch|patchError) != 0 &&
+			p.patchStatus&(patchENetApplied|patchENetNomatch|patchError) != 0 {
+			break // 两个补丁均已见终态
+		}
+	}
+	if p.patchStatus != 0 {
+		logger.Infof("[civ6] 引擎补丁状态: %s", DescribePatchStatus(p.patchStatus))
 	}
 
-	logger.Infof("[civ6] 注入成功")
 	p.gamePath = gamePath
 	p.injected = true
 	return nil
 }
 
-// deactivate 运行解除注入工具。
+// deactivate 运行解除注入工具（DLL 卸载流程自动还原两个引擎补丁字节）。
 func (p *Plugin) deactivate() error {
-	// 检测游戏是否运行（SoGame 端提供错误提示，exe 报错仅作为兜底）
-	if findProcessPath("CivilizationVI.exe") == "" {
-		return fmt.Errorf("未检测到 CivilizationVI.exe 进程，请先启动游戏")
+	if _, _, _, err := findGameProcess(); err != nil {
+		return fmt.Errorf("未检测到文明6 进程，请先启动游戏")
 	}
 
 	runtimeDir, err := FindRuntimeDir()
 	if err != nil {
 		return fmt.Errorf("找不到 injciv6 运行时: %w", err)
+	}
+	if err := VerifyRuntime(runtimeDir); err != nil {
+		return err
 	}
 
 	exePath := filepath.Join(runtimeDir, Civ6RemoveExe)
@@ -203,28 +260,31 @@ func (p *Plugin) deactivate() error {
 		return fmt.Errorf("解除注入失败: %w\n%s", err, string(output))
 	}
 
-	logger.Infof("[civ6] 解除注入成功")
+	logger.Infof("[civ6] 解除注入成功（引擎补丁已随 DLL 卸载还原）")
 	p.injected = false
+	p.patchStatus = 0
 	return nil
 }
 
-// findGamePath 通过扫描运行中进程定位 CivilizationVI.exe 所在目录。
-func (p *Plugin) findGamePath() (string, error) {
-	if p.gamePath != "" {
-		if _, err := os.Stat(filepath.Join(p.gamePath, "CivilizationVI.exe")); err == nil {
-			return p.gamePath, nil
-		}
+// classifyInjectorError 注入器失败的哨兵分类（§4.5：每类形态一句人话
+// 解决方法，衔接 F-3 模式——裸错误输出对用户毫无指引）。
+func classifyInjectorError(rawErr error, output string) error {
+	lower := strings.ToLower(output)
+	switch {
+	case strings.Contains(lower, "拒绝访问"), strings.Contains(lower, "access is denied"):
+		return fmt.Errorf("注入被拒绝访问。解决方法：游戏可能以更高权限运行，请右键以管理员身份运行 SoGame 后重试；仍失败则是安全软件在内核层拦截注入器，请将其加入信任区后重试（原始输出: %s）", strings.TrimSpace(output))
+	case strings.Contains(lower, "not found"), strings.Contains(lower, "未找到"):
+		return fmt.Errorf("注入器未找到目标进程。解决方法：请确认文明6 已启动且为 Steam/EOS 正版进程（原始输出: %s）", strings.TrimSpace(output))
+	default:
+		return fmt.Errorf("注入失败。解决方法：Windows Defender 大概率会拦截注入器，请暂时关闭实时防护或将 SoGame 目录加入信任区后重试（原始输出: %s）", strings.TrimSpace(output))
 	}
-
-	exePath := findProcessPath("CivilizationVI.exe")
-	if exePath != "" {
-		dir := filepath.Dir(exePath)
-		logger.Infof("[civ6] 从运行进程检测到游戏目录: %s", dir)
-		return dir, nil
-	}
-
-	return "", fmt.Errorf("未找到 CivilizationVI.exe 进程，请先启动游戏")
 }
 
-// findProcessPath 的实现在 proc_windows.go（Toolhelp32 原生快照，
-// 替代旧 PowerShell/WMIC 双子进程方案）。
+// mustProcessPath 由 PID 取进程路径（findGameProcess 刚刚命中过，必然可查；
+// 防御性兜底走一次按名查找）。
+func mustProcessPath(pid uint32, gameName string) string {
+	if path, ok := processImagePath(pid); ok {
+		return path
+	}
+	return findProcessPath(gameName)
+}
