@@ -1,3 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 SoGame Contributors
+//
+// This file is part of SoGame.
+//
+// SoGame is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// SoGame is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with SoGame. If not, see <https://www.gnu.org/licenses/>.
+
 package logger
 
 import (
@@ -10,6 +28,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"sogame/internal/observability"
 )
 
 type LogLevel int
@@ -117,6 +137,10 @@ func (l *Logger) log(level LogLevel, msg string) {
 		return
 	}
 
+	// 安全红线:房间码/令牌/密钥不得落盘。在最终写盘点统一脱敏,
+	// 把"调用点自觉"变为机制保证。
+	msg = observability.Redact(msg)
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -209,7 +233,8 @@ func (l *Logger) rotateLogFile() {
 // Debugf 调试日志
 func Debugf(format string, args ...interface{}) {
 	if globalLogger == nil {
-		log.Printf("[DEBUG] "+format, args...)
+		// fallback 通道同样强制脱敏：Init 失败不代表敏感值可以裸奔。
+		log.Print("[DEBUG] " + observability.Redact(fmt.Sprintf(format, args...)))
 		return
 	}
 	globalLogger.log(DEBUG, fmt.Sprintf(format, args...))
@@ -218,7 +243,7 @@ func Debugf(format string, args ...interface{}) {
 // Infof 信息日志
 func Infof(format string, args ...interface{}) {
 	if globalLogger == nil {
-		log.Printf("[INFO] "+format, args...)
+		log.Print("[INFO] " + observability.Redact(fmt.Sprintf(format, args...)))
 		return
 	}
 	globalLogger.log(INFO, fmt.Sprintf(format, args...))
@@ -227,7 +252,7 @@ func Infof(format string, args ...interface{}) {
 // Warnf 警告日志
 func Warnf(format string, args ...interface{}) {
 	if globalLogger == nil {
-		log.Printf("[WARN] "+format, args...)
+		log.Print("[WARN] " + observability.Redact(fmt.Sprintf(format, args...)))
 		return
 	}
 	globalLogger.log(WARN, fmt.Sprintf(format, args...))
@@ -236,7 +261,7 @@ func Warnf(format string, args ...interface{}) {
 // Errorf 错误日志
 func Errorf(format string, args ...interface{}) {
 	if globalLogger == nil {
-		log.Printf("[ERROR] "+format, args...)
+		log.Print("[ERROR] " + observability.Redact(fmt.Sprintf(format, args...)))
 		return
 	}
 	globalLogger.log(ERROR, fmt.Sprintf(format, args...))

@@ -1,3 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 SoGame Contributors
+//
+// This file is part of SoGame.
+//
+// SoGame is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// SoGame is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with SoGame. If not, see <https://www.gnu.org/licenses/>.
+
 package n2n
 
 import (
@@ -19,6 +37,7 @@ import (
 	"sogame/internal/config"
 	"sogame/internal/logger"
 	"sogame/internal/platform"
+	"sogame/internal/syspath"
 
 	"golang.org/x/sys/windows"
 )
@@ -81,6 +100,15 @@ type Edge struct {
 	authConflictRetries      int
 	registrationRetryPending bool
 	mgmtPort                 int
+	// generation 在每次 Start 成功时递增，标识当前进程代际：
+	// 旧进程的 Wait goroutine 退出时据此判断自己是否仍是当前实例
+	// （Stop/Start 快速交替后 e.cmd 字段已指向新进程，旧 goroutine 若
+	// 直接引用字段会误等新进程、误删新 PID 文件、误触发重启）。
+	generation uint64
+	// stderrBuf/stderrMu 收集 stderr 诊断输出：stderr goroutine 写、
+	// Wait/立即退出路径读，strings.Builder 非并发安全必须加锁。
+	stderrMu  sync.Mutex
+	stderrBuf strings.Builder
 }
 
 func maskEdgeKey(key string) string {
@@ -170,13 +198,18 @@ func BuildArgs(cfg *config.Config) []string {
 	return args
 }
 
+// BuildArgsForLogging 返回脱敏后的 argv（-k 的值替换为 ******），仅用于
+// 日志输出；与 BuildArgs 保持同源，避免日志丢失扩展参数（-d/-t 等）。
 func BuildArgsForLogging(cfg *config.Config) []string {
-	return []string{
-		"-c", cfg.Community,
-		"-k", "******",
-		"-a", cfg.IP,
-		"-l", cfg.Supernode,
+	args := BuildArgs(cfg)
+	masked := make([]string, len(args))
+	copy(masked, args)
+	for i := 0; i+1 < len(masked); i++ {
+		if masked[i] == "-k" {
+			masked[i+1] = "******"
+		}
 	}
+	return masked
 }
 
 func (e *Edge) Start(cfg *config.Config) error {
@@ -249,12 +282,15 @@ func (e *Edge) Start(cfg *config.Config) error {
 
 	args := BuildArgs(cfg)
 
+	// 安全红线：edge argv 含明文社区密钥（-k），日志只允许打印脱敏版本；
+	// 切勿直接打印 BuildArgs 的结果。
+	logArgs := BuildArgsForLogging(cfg)
 	logger.Debugf("edge args:")
-	for i := 0; i < len(args); i += 2 {
-		if i+1 < len(args) {
-			logger.Debugf("  %s %s", args[i], args[i+1])
+	for i := 0; i < len(logArgs); i += 2 {
+		if i+1 < len(logArgs) {
+			logger.Debugf("  %s %s", logArgs[i], logArgs[i+1])
 		} else {
-			logger.Debugf("  %s", args[i])
+			logger.Debugf("  %s", logArgs[i])
 		}
 	}
 
@@ -298,14 +334,20 @@ func (e *Edge) Start(cfg *config.Config) error {
 		}
 	}()
 
-	// 收集 stderr 输出，用于诊断 edge 进程启动失败
-	var stderrBuf strings.Builder
+	// 收集 stderr 输出，用于诊断 edge 进程启动失败。
+	// 经 e.stderrMu 加锁写入（M-W2：stderr goroutine 与 Wait/立即退出
+	// 读取路径并发访问，strings.Builder 非并发安全）。
+	e.stderrMu.Lock()
+	e.stderrBuf.Reset()
+	e.stderrMu.Unlock()
 	go func() {
 		scanner := bufio.NewScanner(stderrPipe)
 		for scanner.Scan() {
 			line := scanner.Text()
-			stderrBuf.WriteString(line)
-			stderrBuf.WriteString("\n")
+			e.stderrMu.Lock()
+			e.stderrBuf.WriteString(line)
+			e.stderrBuf.WriteString("\n")
+			e.stderrMu.Unlock()
 			logger.Infof("[EDGE stderr] %s", line)
 			e.parseEdgeOutput(line)
 		}
@@ -313,25 +355,40 @@ func (e *Edge) Start(cfg *config.Config) error {
 
 	e.cmd = cmd
 	e.done = make(chan struct{})
+	e.generation++
 	e.isHealthy = true
 	e.lastHealthCheck = time.Now()
 
 	done := e.done
 	pid := e.cmd.Process.Pid
+	generation := e.generation
 
 	e.mu.Unlock()
 
 	go func() {
-		err := e.cmd.Wait()
+		// 只 Wait 自己启动的进程实例（H-9：引用字段 e.cmd 会在
+		// Stop/Start 快速交替后等待错误的进程，产生双回调/误删 PID）。
+		err := cmd.Wait()
 		close(done)
 
-		// 进程退出后清除 PID 文件
-		clearEdgePID()
-
 		e.mu.Lock()
+		// 代际检查（H-10）：已有新进程接管时，本 goroutine 只做自身
+		// 收尾（close(done)），不碰共享状态、不清 PID 文件、不重启
+		// 不回调——那些属于新实例的生命周期。
+		if e.generation != generation {
+			superseded := e.generation > generation
+			e.mu.Unlock()
+			if superseded {
+				logger.Debugf("edge wait goroutine for PID %d superseded by a new start", pid)
+			}
+			return
+		}
+		// 仍是当前实例：清除 PID 文件。
+		clearEdgePID()
 		e.isHealthy = false
 		wasManualStop := e.manualStop
 		shouldRestart := e.autoRestart && e.restartCount < e.maxRestarts && !wasManualStop
+		callback := e.callback
 		e.mu.Unlock()
 
 		if wasManualStop {
@@ -340,7 +397,10 @@ func (e *Edge) Start(cfg *config.Config) error {
 		}
 
 		if err != nil {
-			stderrOutput := strings.TrimSpace(stderrBuf.String())
+			// 等待 stderr 采集收尾后取快照（cmd.Wait 返回不保证管道读完；
+			// 锁保证无数据竞争，短等待提高快照完整性）。
+			time.Sleep(200 * time.Millisecond)
+			stderrOutput := e.stderrSnapshot()
 			logger.Errorf("edge process exited with error: %v", err)
 			if stderrOutput != "" {
 				logger.Errorf("edge stderr output:\n%s", stderrOutput)
@@ -356,40 +416,54 @@ func (e *Edge) Start(cfg *config.Config) error {
 
 				time.Sleep(e.restartCooldown)
 
+				// 冷却期间用户可能已手动断开：尊重显式意图，不复活进程。
+				// 冷却期间用户可能已手动重连（Start 新实例）：代际变化时
+				// 不得用旧配置劫持新进程（H-10）。
+				e.mu.Lock()
+				stopped := e.manualStop
+				generationChanged := e.generation != generation
+				e.mu.Unlock()
+				if stopped {
+					logger.Infof("auto-restart cancelled: manually stopped during cooldown")
+					return
+				}
+				if generationChanged {
+					logger.Infof("auto-restart cancelled: a newer edge start took over during cooldown")
+					return
+				}
+
 				if restartErr := e.Start(cfg); restartErr != nil {
 					logger.Errorf("auto-restart failed: %v", restartErr)
-					if e.callback != nil {
-						e.callback(false, "进程意外退出，自动重启失败: "+restartErr.Error())
+					if callback != nil {
+						callback(false, "进程意外退出，自动重启失败: "+restartErr.Error())
 					}
 				} else {
 					logger.Infof("auto-restart succeeded")
-					if e.callback != nil {
-						e.callback(true, "进程已自动重启")
+					if callback != nil {
+						callback(true, "进程已自动重启")
 					}
 				}
 			} else {
-				if e.callback != nil {
+				if callback != nil {
 					if e.restartCount >= e.maxRestarts {
-						stderrOutput := strings.TrimSpace(stderrBuf.String())
 						errMsg := fmt.Sprintf("进程意外退出，已达到最大重启次数 (%d)", e.maxRestarts)
 						if stderrOutput != "" {
 							errMsg += "\n错误输出:\n" + stderrOutput
 						}
-						e.callback(false, errMsg)
+						callback(false, errMsg)
 					} else {
-						stderrOutput := strings.TrimSpace(stderrBuf.String())
 						errMsg := "进程意外退出: " + err.Error()
 						if stderrOutput != "" {
 							errMsg += "\n错误输出:\n" + stderrOutput
 						}
-						e.callback(false, errMsg)
+						callback(false, errMsg)
 					}
 				}
 			}
 		} else {
 			logger.Infof("edge process exited normally (PID: %d)", pid)
-			if e.callback != nil {
-				e.callback(false, "进程已停止")
+			if callback != nil {
+				callback(false, "进程已停止")
 			}
 		}
 	}()
@@ -397,12 +471,14 @@ func (e *Edge) Start(cfg *config.Config) error {
 	for i := 0; i < 10; i++ {
 		time.Sleep(50 * time.Millisecond)
 		e.mu.Lock()
-		exited := e.cmd.ProcessState != nil
+		// 用局部 cmd 而非 e.cmd 字段：Start 期间本实例就是 cmd；
+		// 引用字段在 Stop/Start 交替后会误检新进程。
+		exited := cmd.ProcessState != nil
 		e.mu.Unlock()
 		if exited {
 			// 等待 stderr 收集完成
 			time.Sleep(200 * time.Millisecond)
-			stderrOutput := strings.TrimSpace(stderrBuf.String())
+			stderrOutput := e.stderrSnapshot()
 			logger.Errorf("edge process exited immediately (PID: %d)", pid)
 			if stderrOutput != "" {
 				logger.Errorf("edge stderr output:\n%s", stderrOutput)
@@ -439,17 +515,28 @@ func (e *Edge) Reset() {
 	// Start() 误把 authConflictRetries 重置为 0（注册冲突重试计数器归零 Bug）。
 }
 
+// stderrSnapshot 返回 stderr 诊断输出的快照（线程安全）。
+func (e *Edge) stderrSnapshot() string {
+	e.stderrMu.Lock()
+	defer e.stderrMu.Unlock()
+	return strings.TrimSpace(e.stderrBuf.String())
+}
+
 func (e *Edge) Stop() error {
 	e.stopMu.Lock()
 	defer e.stopMu.Unlock()
 
 	e.mu.Lock()
+	// 无论进程是否已退出都标记手动停止并取消挂起的重试：此前"进程已
+	// 退出则直接返回"会让挂起的自动重启（10s 冷却）与注册冲突重试
+	// （AfterFunc）在用户以为已断开的状态下复活 edge 进程。
+	e.manualStop = true
+	e.registrationRetryPending = false
 	if e.cmd == nil || e.cmd.ProcessState != nil {
 		e.mu.Unlock()
 		return nil
 	}
 
-	e.manualStop = true
 	pid := e.cmd.Process.Pid
 	done := e.done
 	mgmtPort := e.mgmtPort
@@ -731,22 +818,37 @@ func KillOrphanEdgeProcess() error {
 	return nil
 }
 
-func (e *Edge) parseEdgeOutput(line string) {
-	lineLower := strings.ToLower(line)
-
-	// 优先检测注册成功状态（这是最终成功状态）
-	// n2n edge v3 多种输出格式：
-	//   [OK] edge <<< ================ >>> supernode
-	//   registered with supernode
-	//   successfully registered
-	//   连接状态: 已成功注册到中心节点
-	if strings.Contains(lineLower, "registered with supernode") ||
+// isRegistrationSuccessLine 判断 edge 输出行（已转小写）是否表示
+// "已成功注册到中心节点"（最终成功状态）。从 parseEdgeOutput 抽出为
+// 纯函数以便单元测试。n2n edge v3 多种输出格式：
+//   [OK] edge <<< ================ >>> supernode
+//   registered with supernode
+//   successfully registered
+//   连接状态: 已成功注册到中心节点
+//
+// 注意：最后的 (ok && edge && supernode) 组合条件较宽，理论上可能把
+// 普通 OK 行误判为注册成功——保留该行为以兼容现存部署，修改需实测。
+func isRegistrationSuccessLine(lineLower string) bool {
+	return strings.Contains(lineLower, "registered with supernode") ||
 		strings.Contains(lineLower, "successfully registered") ||
 		(strings.Contains(lineLower, "<<<") && strings.Contains(lineLower, ">>>") && strings.Contains(lineLower, "supernode")) ||
 		strings.Contains(lineLower, "连接状态: 已成功注册到中心节点") ||
-		strings.Contains(lineLower, "edge_operate") && strings.Contains(lineLower, "supernode") && !strings.Contains(lineLower, "error") ||
-		strings.Contains(lineLower, "supernode0:") && strings.Contains(lineLower, "ok") ||
-		(strings.Contains(lineLower, "ok") && strings.Contains(lineLower, "edge") && strings.Contains(lineLower, "supernode")) {
+		(strings.Contains(lineLower, "edge_operate") && strings.Contains(lineLower, "supernode") && !strings.Contains(lineLower, "error")) ||
+		(strings.Contains(lineLower, "supernode0:") && strings.Contains(lineLower, "ok")) ||
+		(strings.Contains(lineLower, "ok") && strings.Contains(lineLower, "edge") && strings.Contains(lineLower, "supernode"))
+}
+
+// isConnectedToSupernodeLine 判断输出行是否表示"已连接到中心节点"
+// （中间状态，不是最终成功）。
+func isConnectedToSupernodeLine(lineLower string) bool {
+	return strings.Contains(lineLower, "connected to supernode") ||
+		strings.Contains(lineLower, "supernode connection established")
+}
+
+func (e *Edge) parseEdgeOutput(line string) {
+	lineLower := strings.ToLower(line)
+
+	if isRegistrationSuccessLine(lineLower) {
 		e.mu.Lock()
 		if e.connectionState == StateRegistered {
 			e.mu.Unlock()
@@ -781,8 +883,7 @@ func (e *Edge) parseEdgeOutput(line string) {
 	}
 
 	// 检测 TCP 连接成功（中间状态，不是最终成功）
-	if strings.Contains(lineLower, "connected to supernode") ||
-		strings.Contains(lineLower, "supernode connection established") {
+	if isConnectedToSupernodeLine(lineLower) {
 		e.mu.Lock()
 		// 只有在 Connecting 状态下才升级为 Connected
 		// 如果已经 Registered，不降级
@@ -943,7 +1044,7 @@ func (e *Edge) postConnectCheck() {
 }
 
 func (e *Edge) pingVPNAddress(ip string) error {
-	cmd := exec.Command("ping", "-n", "1", "-w", "2000", ip)
+	cmd := exec.Command(syspath.System32("ping.exe"), "-n", "1", "-w", "2000", ip)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -1133,7 +1234,7 @@ func MeasureNodeLatency(address string) int {
 // pingHost 对目标主机执行一次 ICMP ping，返回延迟毫秒数
 // 使用 Windows 系统 ping 命令，解析输出中的延迟值
 func pingHost(host string) int {
-	cmd := exec.Command("ping", "-n", "1", "-w", "2000", host)
+	cmd := exec.Command(syspath.System32("ping.exe"), "-n", "1", "-w", "2000", host)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -1250,7 +1351,7 @@ func processStartTime(pid int) (int64, error) {
 
 // edgeProcessRunning 检查指定 PID 的进程是否仍在运行
 func edgeProcessRunning(pid int) bool {
-	cmd := exec.Command("tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/NH", "/FO", "CSV")
+	cmd := exec.Command(syspath.System32("tasklist.exe"), "/FI", fmt.Sprintf("PID eq %d", pid), "/NH", "/FO", "CSV")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -1368,7 +1469,7 @@ func terminateEdgeProcessWindows(pid int, done <-chan struct{}, mgmtPort int) er
 
 	// 第三层：taskkill /F 强制终止
 	logger.Infof("graceful shutdown tier 3: taskkill /F (force kill)")
-	cmd := exec.Command("taskkill", "/F", "/T", "/PID", fmt.Sprintf("%d", pid))
+	cmd := exec.Command(syspath.System32("taskkill.exe"), "/F", "/T", "/PID", fmt.Sprintf("%d", pid))
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -1384,19 +1485,30 @@ func terminateEdgeProcessWindows(pid int, done <-chan struct{}, mgmtPort int) er
 // scheduleRegistrationRetry 在检测到认证冲突（IP/MAC 已被占用）时自动重试
 func (e *Edge) scheduleRegistrationRetry() {
 	e.mu.Lock()
-	if e.authConflictRetries >= maxAuthConflictRetry {
+	retries := e.authConflictRetries
+	if retries >= maxAuthConflictRetry {
 		e.mu.Unlock()
-		logger.Warnf("auth conflict retry limit reached (%d/%d), giving up", e.authConflictRetries, maxAuthConflictRetry)
+		logger.Warnf("auth conflict retry limit reached (%d/%d), giving up", retries, maxAuthConflictRetry)
 		return
 	}
 	e.authConflictRetries++
+	retries = e.authConflictRetries
 	e.registrationRetryPending = true
 	cfg := e.config
 	e.mu.Unlock()
 
-	logger.Infof("scheduling auth conflict retry %d/%d after %v", e.authConflictRetries, maxAuthConflictRetry, authRetryDelay)
+	logger.Infof("scheduling auth conflict retry %d/%d after %v", retries, maxAuthConflictRetry, authRetryDelay)
 
 	time.AfterFunc(authRetryDelay, func() {
+		// 定时器无法取消：回调时检查手动停止/重试已撤销，避免在用户
+		// 显式断开后复活 edge 进程。
+		e.mu.Lock()
+		if e.manualStop || !e.registrationRetryPending {
+			e.mu.Unlock()
+			logger.Infof("auth conflict retry cancelled: manually stopped")
+			return
+		}
+		e.mu.Unlock()
 		if err := e.Start(cfg); err != nil {
 			logger.Errorf("auth conflict retry failed: %v", err)
 		}

@@ -1,3 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 SoGame Contributors
+//
+// This file is part of SoGame.
+//
+// SoGame is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// SoGame is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with SoGame. If not, see <https://www.gnu.org/licenses/>.
+
 package nic
 
 import "fmt"
@@ -9,6 +27,12 @@ type Info struct {
 	Luid         uint64
 	AdminStatus  uint32
 	OperStatus   uint32
+	// IsFilterInterface 标记该接口是否为 NDIS 过滤 miniport（如 cFosSpeed、
+	// Lightweight Filter 等过滤驱动生成的虚拟接口）。
+	// 来源：MibIfRow2.InterfaceAndOperStatusFlags 的 FilterInterface 位（bit 1）。
+	// 过滤 miniport 不是真实物理/虚拟适配器，无法通过 HrRenameConnection 改名，
+	// 且可能继承底层适配器的描述导致被误判为 TAP 实例。
+	IsFilterInterface bool
 }
 
 // AdminText 返回管理状态（启用/禁用）的中文描述。
