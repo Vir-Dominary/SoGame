@@ -252,20 +252,32 @@ type inviteData struct {
 	Community string `json:"c"`
 	Key       string `json:"k"`
 	Supernode string `json:"s"`
+	// HostIP 是房主在虚拟网中的稳定 IP（generateStableIP 派生）。
+	// 随邀请码 v3 分发（bit1），客机侧插件（如文明6 注入）用作发现目标；
+	// 纯经典模式场景无消费者时仅作为信息携带，不影响连接。
+	HostIP string `json:"h,omitempty"`
 }
 
 const communityPrefix = "community-"
 
 // encodeInvite 将邀请数据编码为邀请码。
-// 优先使用 v2 紧凑格式（base64url + "|" 分隔），不满足条件时回退到 v1 JSON 格式。
+// 优先使用 v3 分组紧凑格式（SG-XXXX-XXXX，Crockford Base32 + crc8，
+// 见 invite_codec.go——2026-12-22 标准化），不满足条件时回退 v1 JSON 格式。
+// v2（整串 base64url）不再生成，保留解码兼容。
 func encodeInvite(data inviteData) (string, error) {
+	// 尝试 v3 格式：标准 "community-XXX" 社区名 + 16 字节 hex 密钥
+	if strings.HasPrefix(data.Community, communityPrefix) {
+		if code, err := encodeInviteV3(data, config.DefaultSupernode); err == nil {
+			return code, nil
+		}
+	}
+
 	// 尝试 v2 格式：仅适用于标准 "community-XXX" 社区名 + hex 密钥
 	if strings.HasPrefix(data.Community, communityPrefix) {
-		keyBytes, err := hex.DecodeString(data.Key)
-		if err == nil {
+		if keyBytes, err := hex.DecodeString(data.Key); err == nil {
 			communityShort := data.Community[len(communityPrefix):]
 			keyB64 := base64.RawURLEncoding.EncodeToString(keyBytes)
-			inner := communityShort + "|" + keyB64 + "|" + data.Supernode
+			inner := communityShort + "|" + keyB64 + "|" + data.Supernode + "|" + data.HostIP
 			return base64.RawURLEncoding.EncodeToString([]byte(inner)), nil
 		}
 	}
@@ -278,7 +290,8 @@ func encodeInvite(data inviteData) (string, error) {
 	return base64.StdEncoding.EncodeToString(jsonBytes), nil
 }
 
-// decodeInvite 解码邀请码，同时支持 v1（JSON + standard base64）和 v2（紧凑格式）。
+// decodeInvite 解码邀请码，同时支持 v3（SG- 分组格式）、v2（紧凑格式）
+// 与 v1（JSON + standard base64）。存量用户的旧码始终可用。
 func decodeInvite(code string) (*inviteData, error) {
 	// 长度上限：邀请码是"群名+密钥+节点"的紧凑编码，正常在数百字节内；
 	// 超长输入只会是畸形数据，提前拒绝避免无谓的 base64 内存放大。
@@ -286,6 +299,17 @@ func decodeInvite(code string) (*inviteData, error) {
 	if len(code) == 0 || len(code) > maxInviteLength {
 		return nil, fmt.Errorf("无效的邀请码格式")
 	}
+
+	// 尝试 v3：SG- 前缀（大小写不敏感 + 纠错映射在解码器内处理）。
+	// 省略形态（编码时 supernode=默认节点）返回空，此处回填当前默认——
+	// 下游 NormalizeSupernode 迁移机制不变（默认节点废弃时仍会被替换）。
+	if data, err := decodeInviteV3(code); err == nil {
+		if data.Supernode == "" {
+			data.Supernode = config.DefaultSupernode
+		}
+		return data, nil
+	}
+
 	// 尝试 v1：standard base64 + JSON
 	if decoded, err := base64.StdEncoding.DecodeString(code); err == nil {
 		s := string(decoded)
@@ -312,10 +336,11 @@ func decodeInvite(code string) (*inviteData, error) {
 }
 
 // parseInviteV2 解析 v2 格式的邀请码内容（已 base64 解码后的字符串）。
-// 格式：<community_short>|<key_base64url>|<supernode>
+// 格式：<community_short>|<key_base64url>|<supernode>[|<host_ip>]
+// 第 4 字段 host_ip 为可选（旧版 v2 邀请码不含此字段）。
 func parseInviteV2(s string) (*inviteData, error) {
-	parts := strings.SplitN(s, "|", 3)
-	if len(parts) != 3 {
+	parts := strings.SplitN(s, "|", 4)
+	if len(parts) < 3 {
 		return nil, fmt.Errorf("v2 格式字段数不足")
 	}
 
@@ -324,11 +349,15 @@ func parseInviteV2(s string) (*inviteData, error) {
 		return nil, fmt.Errorf("v2 密钥解码失败: %w", err)
 	}
 
-	return &inviteData{
+	data := &inviteData{
 		Community: communityPrefix + parts[0],
 		Key:       hex.EncodeToString(keyBytes),
 		Supernode: parts[2],
-	}, nil
+	}
+	if len(parts) >= 4 {
+		data.HostIP = parts[3]
+	}
+	return data, nil
 }
 
 func getStableDeviceID() string {
@@ -378,6 +407,7 @@ func (a *App) GenerateInvite(supernode string) (string, error) {
 		Community: a.cfg.Community,
 		Key:       a.cfg.Key,
 		Supernode: supernode,
+		HostIP:    generateStableIP(getStableDeviceID(), a.cfg.Community),
 	}
 	if data.Supernode == "" {
 		// 防御：前端未传节点时以当前默认节点编码，保证邀请码自足可用
