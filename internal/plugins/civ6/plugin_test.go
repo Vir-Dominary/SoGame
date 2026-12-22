@@ -4,6 +4,7 @@ package civ6
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -186,7 +187,94 @@ func TestClassifyInjectorError(t *testing.T) {
 	}
 }
 
-// ---- 生命周期 ----
+// ---- 自动注入（AutoInjector） ----
+
+// withGameProbe 替换游戏进程探测注入点并返回恢复闭包。
+// running=true 时模拟游戏在跑（返回伪 PID），false 模拟未启动。
+func withGameProbe(running bool) (restore func()) {
+	original := gameProcessProbe
+	gameProcessProbe = func() (uint32, string, string, error) {
+		if running {
+			return 4242, `C:\Games\CivilizationVI\CivilizationVI_DX12.exe`, "CivilizationVI_DX12.exe", nil
+		}
+		return 0, "", "", fmt.Errorf("未检测到文明6 进程，请先启动游戏")
+	}
+	return func() { gameProcessProbe = original }
+}
+
+// TestAutoTriggerMatrix：自动注入条件矩阵（plugin.AutoInjector 契约）。
+func TestAutoTriggerMatrix(t *testing.T) {
+	restoreReady := withReadyStub(true)
+	defer restoreReady()
+	restoreGame := withGameProbe(true)
+	defer restoreGame()
+
+	connected := plugin.Session{Connected: true, IsHost: true, HostIP: "10.10.10.1"}
+
+	// 全条件满足 → 触发（房主）。
+	p := New()
+	if ok, reason := p.AutoTrigger(connected); !ok {
+		t.Fatalf("全条件满足应触发，got %q", reason)
+	}
+
+	// 已注入 → 不触发。
+	p.injected = true
+	if ok, _ := p.AutoTrigger(connected); ok {
+		t.Fatal("已注入不得重复触发")
+	}
+	p.injected = false
+
+	// 执行中 → 不触发（轮询防重入的第一道）。
+	if !p.beginActivate() {
+		t.Fatal("beginActivate 首次必须成功")
+	}
+	if ok, reason := p.AutoTrigger(connected); ok {
+		_ = reason
+		t.Fatal("执行中不得触发")
+	}
+	// 并发第二个 beginActivate 必须被互斥挡下。
+	if p.beginActivate() {
+		t.Fatal("并发 beginActivate 必须失败（互斥）")
+	}
+	p.endActivate()
+
+	// 游戏未运行 → 不触发。
+	restoreGameNotRunning := withGameProbe(false)
+	defer restoreGameNotRunning()
+	if ok, _ := p.AutoTrigger(connected); ok {
+		t.Fatal("游戏未运行不得触发")
+	}
+	restoreGame()
+
+	// 未连接房间 → 不触发。
+	if ok, _ := p.AutoTrigger(plugin.Session{}); ok {
+		t.Fatal("未连接不得触发")
+	}
+}
+
+// TestStatusExposesAutoInject：满足条件时 Status.Details 必须带 auto_inject
+// 标记（前端轮询的判定通道），失败原因经 last_error 透出。
+func TestStatusExposesAutoInject(t *testing.T) {
+	restoreReady := withReadyStub(true)
+	defer restoreReady()
+	restoreGame := withGameProbe(true)
+	defer restoreGame()
+
+	p := New()
+	status := p.Status(plugin.Session{Connected: true, IsHost: true, HostIP: "10.10.10.1"})
+	if status.Details["auto_inject"] != "1" {
+		t.Fatalf("满足条件时 Details.auto_inject 应为 1，got %q（前端无法触发自动注入）", status.Details["auto_inject"])
+	}
+
+	// 注入失败原因透出。
+	p.mu.Lock()
+	p.lastAutoError = "注入被安全软件拦截"
+	p.mu.Unlock()
+	status = p.Status(plugin.Session{Connected: true, IsHost: true, HostIP: "10.10.10.1"})
+	if status.Details["last_error"] != "注入被安全软件拦截" {
+		t.Fatalf("last_error 应透出，got %q", status.Details["last_error"])
+	}
+}
 
 // withReadyStub 替换就绪检查注入点并返回恢复闭包。
 func withReadyStub(ready bool) (restore func()) {

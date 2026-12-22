@@ -62,6 +62,8 @@ export function GetNodes():Promise<Array<app.NodeInfo>>;
 
 export function GetNodesWithLatency():Promise<Array<app.NodeLatencyInfo>>;
 
+export function GetPluginAutoConsent(arg1:string):Promise<boolean>;
+
 export function GetPluginDebugInfo():Promise<app.PluginDebugInfo>;
 
 export function GetPluginStatus(arg1:string):Promise<plugin.Status>;
@@ -85,5 +87,7 @@ export function RunDiagnostics(arg1:Array<string>):Promise<diagnose.Report>;
 export function SaveExpressSettings(arg1:string,arg2:string):Promise<void>;
 
 export function SetMode(arg1:string):Promise<void>;
+
+export function SetPluginAutoConsent(arg1:string,arg2:boolean):Promise<void>;
 
 export function UpgradeTapDriver():Promise<void>;

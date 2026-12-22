@@ -114,6 +114,10 @@ export function GetNodesWithLatency() {
   return window['go']['app']['App']['GetNodesWithLatency']();
 }
 
+export function GetPluginAutoConsent(arg1) {
+  return window['go']['app']['App']['GetPluginAutoConsent'](arg1);
+}
+
 export function GetPluginDebugInfo() {
   return window['go']['app']['App']['GetPluginDebugInfo']();
 }
@@ -160,6 +164,10 @@ export function SaveExpressSettings(arg1, arg2) {
 
 export function SetMode(arg1) {
   return window['go']['app']['App']['SetMode'](arg1);
+}
+
+export function SetPluginAutoConsent(arg1, arg2) {
+  return window['go']['app']['App']['SetPluginAutoConsent'](arg1, arg2);
 }
 
 export function UpgradeTapDriver() {

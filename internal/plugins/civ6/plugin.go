@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -19,9 +20,17 @@ const PluginID = "civ6.injciv6"
 
 // Plugin 将 injciv6 集成封装为 SoGame 插件。
 type Plugin struct {
-	gamePath    string // 已检测到的文明6安装目录
-	injected    bool   // 是否已注入
-	patchStatus uint32 // 注入后从 DLL 日志增量解析出的引擎补丁状态位（0 = 未知）
+	mu       sync.Mutex // 保护 activating/injected/patchStatus（Wails 调用并发）
+	gamePath string     // 已检测到的文明6安装目录
+	injected bool       // 是否已注入
+
+	// activating 是 activate 执行中的并发互斥位：
+	// Wails 每个 JS 调用独立 goroutine，前端自动注入轮询与手动按钮
+	// 可能同时触发——双注入器并发会写两份配置、跑两个进程。
+	// 也供 AutoTrigger 报告"正在执行"以压制重复触发。
+	activating    bool
+	patchStatus   uint32 // 注入后从 DLL 日志增量解析出的引擎补丁状态位（0 = 未知）
+	lastAutoError string // 上次自动注入失败原因（人话，Status 展示，防重复弹授权）
 }
 
 func New() *Plugin {
@@ -100,6 +109,20 @@ func (p *Plugin) Status(session plugin.Session) plugin.Status {
 		}
 	}
 
+	// 前端自动注入轮询的判定通道：满足 AutoTrigger 条件时置位
+	//（已授权的用户由前端直接执行 activate；未授权的由前端弹授权确认）。
+	if auto, autoReason := p.AutoTrigger(session); auto {
+		details["auto_inject"] = "1"
+	} else if autoReason != "" && autoReason != "已注入" {
+		details["auto_inject_reason"] = autoReason
+	}
+	// 上次自动/手动注入失败原因透出（人话哨兵），供面板提示。
+	p.mu.Lock()
+	if p.lastAutoError != "" {
+		details["last_error"] = p.lastAutoError
+	}
+	p.mu.Unlock()
+
 	// 已注入状态：显示补丁状态（游戏关闭则自动重置）。
 	if p.injected {
 		if _, _, _, gameErr := findGameProcess(); gameErr == nil {
@@ -146,6 +169,46 @@ func roleLabel(isHost bool) string {
 	return "客机"
 }
 
+// gameProcessProbe 是游戏进程探测的注入点（测试替身用；生产恒为
+// findGameProcess——DX12 优先回退 DX11）。
+var gameProcessProbe = findGameProcess
+
+// AutoTrigger 声明自动注入条件（plugin.AutoInjector 接口）：
+// 已连接房间 + 运行时就绪 + 角色可用 + 游戏进程在跑 + 当前未注入/未在执行。
+// 宿主在用户授权后据此自动执行 activate——与手动按钮同一 ExecuteAction 路径。
+func (p *Plugin) AutoTrigger(session plugin.Session) (bool, string) {
+	if p.injected {
+		return false, "已注入"
+	}
+	if p.activating {
+		return false, "注入执行中"
+	}
+	if can, reason := p.CanActivate(session); !can {
+		return false, reason
+	}
+	if _, _, _, err := gameProcessProbe(); err != nil {
+		return false, "游戏未运行"
+	}
+	return true, ""
+}
+
+// beginActivate 以互斥锁置位执行标志：并发返回 false（已在执行中）。
+func (p *Plugin) beginActivate() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.activating {
+		return false
+	}
+	p.activating = true
+	return true
+}
+
+func (p *Plugin) endActivate() {
+	p.mu.Lock()
+	p.activating = false
+	p.mu.Unlock()
+}
+
 func (p *Plugin) actions(activateEnabled, deactivateEnabled bool) []plugin.Action {
 	return []plugin.Action{
 		{ID: plugin.ActionActivate, Label: "注入文明6", Enabled: activateEnabled},
@@ -166,8 +229,29 @@ func (p *Plugin) ExecuteAction(actionID string, session plugin.Session) error {
 }
 
 // activate 校验运行时 → 写 json 配置 → 注入 → 读取补丁状态。
+// 并发互斥（自动注入轮询与手动按钮可能同时触发）。
 func (p *Plugin) activate(session plugin.Session) error {
-	// 前置校验按安全顺序：房间语义 → 运行时完整性 → 游戏进程。
+	if !p.beginActivate() {
+		return fmt.Errorf("注入操作正在执行中，请稍候")
+	}
+	defer p.endActivate()
+
+	err := p.doActivate(session)
+	if err != nil {
+		p.mu.Lock()
+		p.lastAutoError = err.Error()
+		p.mu.Unlock()
+		return err
+	}
+	p.mu.Lock()
+	p.lastAutoError = ""
+	p.mu.Unlock()
+	return nil
+}
+
+// doActivate 是注入的实际执行体（由 activate 互斥后调用）：
+// 前置校验按安全顺序：房间语义 → 运行时完整性 → 游戏进程。
+func (p *Plugin) doActivate(session plugin.Session) error {
 	canActivate, reason := p.CanActivate(session)
 	if !canActivate {
 		return fmt.Errorf("%s", reason)

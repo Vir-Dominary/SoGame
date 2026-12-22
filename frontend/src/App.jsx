@@ -34,6 +34,8 @@ import {
   GetPluginStatus,
   GetPluginDebugInfo,
   PluginAction,
+  GetPluginAutoConsent,
+  SetPluginAutoConsent,
   GetMode,
   SetMode,
   GetExpressSettings,
@@ -109,6 +111,13 @@ function App() {
   const [pluginStatuses, setPluginStatuses] = useState({})
   const [pluginDebug, setPluginDebug] = useState(null)
   const [actionLoading, setActionLoading] = useState({})
+  // 插件动作互斥真值（ref 镜像）：轮询 setInterval 闭包捕获的 state 是
+  // 创建时刻的旧快照——防重入判定若读 state 会失效；ref 跨渲染同步可依赖。
+  const actionLoadingRef = useRef({})
+  // 插件自动执行授权缓存（pluginID → bool，来源后端 config；同意后立即生效）
+  const pluginConsentRef = useRef({})
+  // 本次会话是否已弹过自动注入授权确认（去重，防止轮询反复打扰）
+  const consentAskedRef = useRef({})
   const [modeSwitching, setModeSwitching] = useState(false)
   const [updateInfo, setUpdateInfo] = useState(null)
   const [updateProgress, setUpdateProgress] = useState(0)
@@ -246,11 +255,13 @@ function App() {
     }
   }, [status])
 
-  // 连接成功后加载插件列表，并定期刷新插件状态
+  // 连接成功后加载插件列表，并定期刷新插件状态 + 驱动自动注入
   useEffect(() => {
     if (status === 'connected') {
       loadPlugins()
-      // 每 5 秒刷新插件状态（检测游戏进程变化、注入状态等）
+      // 每 5 秒刷新插件状态（检测游戏进程变化、注入状态等）。
+      // 同一节拍驱动自动注入：AutoTrigger 标记（房间连接+游戏在跑+未注入）
+      // 出现即按授权状态执行——"进房间自动注入"的入口即此轮询。
       pluginPollRef.current = setInterval(async () => {
         try {
           const list = await ListPlugins()
@@ -262,6 +273,10 @@ function App() {
               } catch (_) {}
             }
             setPluginStatuses(statuses)
+            // 自动注入判定（已授权静默执行；未授权首次弹确认）
+            for (const p of list) {
+              if (statuses[p.id]) maybeAutoInjectPlugin(p.id, statuses[p.id])
+            }
           }
           // 刷新调试信息
           try {
@@ -288,6 +303,8 @@ function App() {
       for (const p of (list || [])) {
         try {
           statuses[p.id] = await GetPluginStatus(p.id)
+          // 同步授权缓存（config.yaml 持久化，跨会话有效）
+          pluginConsentRef.current[p.id] = await GetPluginAutoConsent(p.id)
         } catch (_) {}
       }
       setPluginStatuses(statuses)
@@ -299,12 +316,51 @@ function App() {
     } catch (_) {}
   }
 
-  const handlePluginAction = async (pluginId, actionId) => {
-    // 知情确认（首次）：本项目首次引入"修改第三方进程内存"类别——注入将
+  // maybeAutoInjectPlugin：插件自动执行入口（5s 轮询驱动）。
+  // 判定链：status 带 auto_inject 标记（后端 AutoTrigger：房间连接+
+  // 游戏进程在跑+未注入）→ 授权检查 → 已授权直接注入 / 未授权弹
+  // 一次性确认（会话去重，同意=持久授权）。
+  const maybeAutoInjectPlugin = async (pluginId, status) => {
+    if (!status || !status.details || status.details.auto_inject !== '1') return
+    if (actionLoadingRef.current[pluginId]) return // 执行中防重入（ref 真值）
+    if (status.state !== 'ready') return
+
+    if (!pluginConsentRef.current[pluginId]) {
+      // 本次会话只问一次；拒绝后不再打扰（下次启动房间再问）。
+      if (consentAskedRef.current[pluginId]) return
+      consentAskedRef.current[pluginId] = true
+      const agreed = window.confirm(
+        '检测到文明6 已启动且房间已连接。\n\n' +
+        '是否授权 SoGame 在今后进入房间时自动完成注入？\n' +
+        '（向游戏进程加载辅助 DLL 并打 2 字节热补丁，修复原版联机缺陷：' +
+        '4 人以上加入卡死、玩家掉线后整局卡死；不修改游戏磁盘文件，' +
+        '解除注入自动还原）\n\n' +
+        '· 同意：本次及以后自动注入，无需手动操作\n' +
+        '· 取消：保持手动（面板按钮仍可用）'
+      )
+      if (!agreed) return
+      pluginConsentRef.current[pluginId] = true
+      try { await SetPluginAutoConsent(pluginId, true) } catch (_) {}
+      // 同意即覆盖此前的"单次知情"标记，后续不再弹手动确认
+      localStorage.setItem(`sogame-inject-consent-${pluginId}`, '1')
+    }
+    // 已授权（或刚授权）→ 自动执行，与手动按钮同一后端路径
+    // （activate 不再弹知情：授权 confirm 即知情载体；quiet=不打断游戏）。
+    try {
+      localStorage.setItem(`sogame-inject-consent-${pluginId}`, '1')
+      await handlePluginAction(pluginId, 'activate', { skipConsent: true, quiet: true })
+    } catch (e) {
+      console.error('auto inject failed:', e)
+    }
+  }
+
+  const handlePluginAction = async (pluginId, actionId, opts = {}) => {
+    // 知情确认（首次手动）：本项目首次引入"修改第三方进程内存"类别——注入将
     // 向文明6 进程加载辅助 DLL 并打 2 字节引擎热补丁（修复原版同样存在的
     // 4 人加入卡死/掉线卡死引擎缺陷）；解除注入自动还原，不改磁盘文件。
+    // 自动路径传 skipConsent：授权 confirm（见 maybeAutoInjectPlugin）已覆盖知情。
     const consentKey = `sogame-inject-consent-${pluginId}`
-    if (actionId === 'activate' && !localStorage.getItem(consentKey)) {
+    if (actionId === 'activate' && !opts.skipConsent && !localStorage.getItem(consentKey)) {
       const agreed = window.confirm(
         '即将注入文明6：向游戏进程加载辅助 DLL，并在游戏引擎内打 2 字节热补丁，' +
         '用于修复游戏原版存在的联机缺陷（4 人以上加入卡死、玩家掉线后整局卡死）。\n\n' +
@@ -314,6 +370,8 @@ function App() {
       if (!agreed) return
       localStorage.setItem(consentKey, '1')
     }
+    if (actionLoadingRef.current[pluginId]) return // 双触发防重入（自动轮询 + 手动按钮并发；ref 真值）
+    actionLoadingRef.current[pluginId] = actionId
     setActionLoading(prev => ({ ...prev, [pluginId]: actionId }))
     try {
       await PluginAction(pluginId, actionId)
@@ -322,13 +380,16 @@ function App() {
       const s = await GetPluginStatus(pluginId)
       setPluginStatuses(prev => ({ ...prev, [pluginId]: s }))
     } catch (e) {
-      setErrorMsg(String(e))
+      // 自动路径的失败不打断用户（可能正在游戏里）：只刷新状态，
+      // 人话哨兵经 Details.last_error 由面板展示；手动路径才弹错误条。
+      if (!opts.quiet) setErrorMsg(String(e))
       // 失败时也刷新状态（后端可能已自动重置）
       try {
         const s = await GetPluginStatus(pluginId)
         setPluginStatuses(prev => ({ ...prev, [pluginId]: s }))
       } catch (_) {}
     } finally {
+      actionLoadingRef.current[pluginId] = null
       setActionLoading(prev => ({ ...prev, [pluginId]: null }))
     }
   }

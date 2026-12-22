@@ -61,6 +61,12 @@ type Config struct {
 	// TapUpgradeDismissedVer 记录用户选择"不再提示"时随程序分发的 TAP 驱动版本。
 	// 当随程序分发的版本变化（程序升级）时，会重新触发升级提示。
 	TapUpgradeDismissedVer string `yaml:"tap_upgrade_dismissed_ver,omitempty"`
+
+	// PluginAutoConsent 记录用户对插件自动执行（如自动注入）的授权，
+	// key 为插件 ID。值为 true 表示授权宿主在满足插件 AutoTrigger 条件时
+	// 自动执行标准 activate 动作；缺失/false = 仅手动模式。
+	// 用户知情同意是自动化的前置条件（首次自动执行前由 UI 弹确认）。
+	PluginAutoConsent map[string]bool `yaml:"plugin_auto_consent,omitempty"`
 }
 
 // encryptor 全局加密器（惰性初始化，见 getEncryptor）。

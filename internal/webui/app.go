@@ -1068,6 +1068,31 @@ func (a *App) GetPluginDebugInfo() PluginDebugInfo {
 	}
 }
 
+// GetPluginAutoConsent 查询用户是否已授权该插件自动执行
+//（前端首次自动注入前弹确认，同意后经 SetPluginAutoConsent 持久化）。
+func (a *App) GetPluginAutoConsent(pluginID string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cfg.PluginAutoConsent[pluginID]
+}
+
+// SetPluginAutoConsent 记录用户对插件自动执行的授权（true=自动，false=仅手动）。
+func (a *App) SetPluginAutoConsent(pluginID string, enabled bool) error {
+	a.mu.Lock()
+	if a.cfg.PluginAutoConsent == nil {
+		a.cfg.PluginAutoConsent = map[string]bool{}
+	}
+	a.cfg.PluginAutoConsent[pluginID] = enabled
+	cfgSnapshot := *a.cfg
+	a.mu.Unlock()
+	// 快照后锁外保存（指针别名经 SaveCached 序列化会与持锁写构成 data race）。
+	if err := config.SaveCached(&cfgSnapshot); err != nil {
+		return fmt.Errorf("保存插件授权设置失败: %w", err)
+	}
+	logger.Infof("插件 %s 自动执行授权=%v", pluginID, enabled)
+	return nil
+}
+
 // ============================================================================
 // 联机模式 API
 // ============================================================================
