@@ -56,6 +56,11 @@ func init() {
 	}
 }
 
+// DefaultSupernode 是内置默认中心节点（host:port）。
+// 邀请码 v3 的省略形态（supernode 与此值一致时不编码）依赖它作为
+// 单一事实源——节点地址变化时只改此处。
+const DefaultSupernode = "8.148.244.159:10090"
+
 func DefaultConfig() *Config {
 	return &Config{
 		Meta: Meta{
@@ -66,7 +71,7 @@ func DefaultConfig() *Config {
 		NodeName:  "my-node",
 		Community: generateRandomCommunity(),
 		Key:       "",
-		Supernode: "8.148.244.159:10090",
+		Supernode: DefaultSupernode,
 		IP:        "10.10.10.10",
 	}
 }
