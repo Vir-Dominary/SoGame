@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+
+	"sogame/internal/crockford"
 )
 
 // 经典模式邀请码 v3：分组式紧凑格式（2026-12-22 标准化）。
@@ -30,11 +32,8 @@ const (
 	supernodeMaxBytes = 64 // supernode 长度上限
 )
 
-// crockfordAlphabet 是 Crockford Base32 字符集：剔除 I/L/O/U 易混字符。
-const crockfordAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-
 // crockfordFixup 是手打纠错映射（与 injciv6 分享码一致：O→0、I/L→1、U→V）。
-var crockfordFixup = strings.NewReplacer("O", "0", "I", "1", "L", "1", "U", "V")
+var crockfordFixup = crockford.Fixup
 
 // encodeInviteV3 将邀请数据编码为 v3 分组格式。
 // supernode 等于默认节点时省略（bit0=0，加入方跟随当前默认；
@@ -82,9 +81,9 @@ func encodeInviteV3(data inviteData, defaultSupernode string) (string, error) {
 		addrBytes := addr.As4()
 		payload = append(payload, addrBytes[:]...)
 	}
-	payload = append(payload, crc8(payload))
+	payload = append(payload, crockford.CRC8(payload))
 
-	encoded := crockfordEncode(payload)
+	encoded := crockford.Encode(payload)
 	var builder strings.Builder
 	builder.WriteString(inviteV3Prefix)
 	for i := 0; i < len(encoded); i += 4 {
@@ -112,7 +111,7 @@ func decodeInviteV3(code string) (*inviteData, error) {
 		return nil, fmt.Errorf("邀请码内容为空")
 	}
 
-	payload, err := crockfordDecode(s)
+	payload, err := crockford.Decode(s)
 	if err != nil {
 		return nil, fmt.Errorf("邀请码有误：%v", err)
 	}
@@ -123,7 +122,7 @@ func decodeInviteV3(code string) (*inviteData, error) {
 		return nil, fmt.Errorf("邀请码版本不兼容（%d），请双方升级到同一版本", payload[0])
 	}
 	body := payload[:len(payload)-1]
-	if crc8(body) != payload[len(payload)-1] {
+	if crockford.CRC8(body) != payload[len(payload)-1] {
 		return nil, fmt.Errorf("邀请码校验失败，可能抄错了某个字符，请直接复制粘贴")
 	}
 
@@ -164,59 +163,4 @@ func decodeInviteV3(code string) (*inviteData, error) {
 		data.HostIP = netip.AddrFrom4([4]byte{body[offset], body[offset+1], body[offset+2], body[offset+3]}).String()
 	}
 	return data, nil
-}
-
-// crockfordEncode 是 Crockford Base32 编码（5 bit 一字符，MSB 先行）。
-func crockfordEncode(data []byte) string {
-	var builder strings.Builder
-	var buf uint32
-	bits := 0
-	for _, b := range data {
-		buf = buf<<8 | uint32(b)
-		bits += 8
-		for bits >= 5 {
-			bits -= 5
-			builder.WriteByte(crockfordAlphabet[(buf>>uint(bits))&0x1F])
-		}
-	}
-	if bits > 0 {
-		builder.WriteByte(crockfordAlphabet[(buf<<uint(5-bits))&0x1F])
-	}
-	return builder.String()
-}
-
-// crockfordDecode 是 Crockford Base32 解码（输入须已过纠错映射）。
-func crockfordDecode(s string) ([]byte, error) {
-	var out []byte
-	var buf uint32
-	bits := 0
-	for _, c := range s {
-		idx := strings.IndexRune(crockfordAlphabet, c)
-		if idx < 0 {
-			return nil, fmt.Errorf("包含非法字符 %q", c)
-		}
-		buf = buf<<5 | uint32(idx)
-		bits += 5
-		if bits >= 8 {
-			bits -= 8
-			out = append(out, byte(buf>>uint(bits)))
-		}
-	}
-	return out, nil
-}
-
-// crc8（poly 0x07，与 injciv6 分享码一致）。
-func crc8(data []byte) byte {
-	var crc byte
-	for _, b := range data {
-		crc ^= b
-		for i := 0; i < 8; i++ {
-			if crc&0x80 != 0 {
-				crc = crc<<1 ^ 0x07
-			} else {
-				crc <<= 1
-			}
-		}
-	}
-	return crc
 }
