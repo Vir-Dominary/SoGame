@@ -45,12 +45,28 @@ func TestPingHostToleratesCIDRSuffix(t *testing.T) {
 }
 
 // TestPingHostRejectsInvalidTargets：非法输入一律 ErrInvalidPingTarget，
-// 不得落到子进程。
+// 不得落到子进程。（注意：IPv6 目标自 2026-12-22 起是合法目标，不再拒绝。）
 func TestPingHostRejectsInvalidTargets(t *testing.T) {
-	for _, host := range []string{"", "not-an-ip", "10.0.0.256", "::1", "nbt://x"} {
+	for _, host := range []string{"", "not-an-ip", "10.0.0.256", "nbt://x"} {
 		if _, err := PingHost(host, time.Second); !errors.Is(err, ErrInvalidPingTarget) {
 			t.Fatalf("host %q: want ErrInvalidPingTarget, got %v", host, err)
 		}
+	}
+}
+
+// TestPingHostIPv6LoopbackSucceeds：IPv6 回环必须可达（ping -6 分支的
+// 核心路径验证——IPv6 直连预检的数据源）。
+func TestPingHostIPv6LoopbackSucceeds(t *testing.T) {
+	rtt, err := PingHost("::1", 2*time.Second)
+	if err != nil {
+		t.Fatalf("IPv6 loopback ping failed: %v", err)
+	}
+	if rtt < 0 {
+		t.Fatalf("negative rtt: %v", rtt)
+	}
+	// 方括号包裹形态（分享码/用户输入的宽容格式）。
+	if _, err := PingHost("[::1]", 2*time.Second); err != nil {
+		t.Fatalf("bracketed IPv6 loopback ping failed: %v", err)
 	}
 }
 

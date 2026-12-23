@@ -10,6 +10,22 @@ export function CheckUpdate() {
   return window['go']['app']['App']['CheckUpdate']();
 }
 
+export function Civ6IPv6Join(arg1) {
+  return window['go']['app']['App']['Civ6IPv6Join'](arg1);
+}
+
+export function Civ6IPv6Leave() {
+  return window['go']['app']['App']['Civ6IPv6Leave']();
+}
+
+export function Civ6IPv6StartHost() {
+  return window['go']['app']['App']['Civ6IPv6StartHost']();
+}
+
+export function Civ6IPv6Status() {
+  return window['go']['app']['App']['Civ6IPv6Status']();
+}
+
 export function Connect(arg1, arg2, arg3, arg4) {
   return window['go']['app']['App']['Connect'](arg1, arg2, arg3, arg4);
 }

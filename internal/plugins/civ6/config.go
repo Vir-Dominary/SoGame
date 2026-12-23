@@ -19,6 +19,7 @@ const (
 	icv6RoleClient = 0 // ICV6_ROLE_CLIENT
 	icv6RoleHost   = 1 // ICV6_ROLE_HOST
 
+	icv6ModeIPv6 = 1 // ICV6_MODE_IPV6：公网 IPv6 直连（方案 A 第三入口）
 	icv6ModeIPv4 = 2 // ICV6_MODE_IPV4：SoGame 虚拟网是 IPv4 单播场景
 )
 
@@ -65,6 +66,32 @@ func BuildRuntimeConfig(sessionHostIP string, isHost bool) RuntimeConfig {
 	} else {
 		config.Role = icv6RoleClient
 		config.HostAddress = sessionHostIP
+	}
+	return config
+}
+
+// BuildIPv6RuntimeConfig 生成 IPv6 直连会话形态的配置（方案 A，mode:1）。
+//
+// 房主：host_address 填 "::0"（injciv6 Readme:109 惯例——服务端注入
+// 时地址字段无实义但建议显式 ::0）；vlan_broadcast_fanout 关闭
+//（该开关服务于 IPv4 虚网多网卡扇出，IPv6 直连无虚网）。
+// 客机：host_address=预检选定的房主 IPv6。
+func BuildIPv6RuntimeConfig(hostAddress string, isHost bool) RuntimeConfig {
+	config := RuntimeConfig{
+		Version:           2,
+		Mode:              icv6ModeIPv6,
+		HostPort:          icv6DefaultPort,
+		GamePort:          icv6DefaultPort,
+		EnableP2P:         true,
+		EnableEnginePatch: true,
+		ConfigSeq:         uint32(time.Now().Unix()),
+	}
+	if isHost {
+		config.Role = icv6RoleHost
+		config.HostAddress = "::0"
+	} else {
+		config.Role = icv6RoleClient
+		config.HostAddress = hostAddress
 	}
 	return config
 }

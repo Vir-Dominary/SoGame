@@ -311,6 +311,33 @@ export namespace app {
 
 }
 
+export namespace civ6 {
+	
+	export class IPv6Status {
+	    active: boolean;
+	    isHost: boolean;
+	    shareCode?: string;
+	    hostAddr?: string;
+	    injected: boolean;
+	    patchMsg?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new IPv6Status(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.active = source["active"];
+	        this.isHost = source["isHost"];
+	        this.shareCode = source["shareCode"];
+	        this.hostAddr = source["hostAddr"];
+	        this.injected = source["injected"];
+	        this.patchMsg = source["patchMsg"];
+	    }
+	}
+
+}
+
 export namespace diagnose {
 	
 	export class CheckItem {

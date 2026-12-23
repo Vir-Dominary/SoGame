@@ -1693,3 +1693,147 @@ body {
   background: rgba(248, 81, 73, 0.12);
   border: 1px solid rgba(248, 81, 73, 0.3);
 }
+
+/* ========== 文明6 IPv6 直连卡片（方案 A 第三入口） ========== */
+.ipv6-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  padding: 16px 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  margin-top: 12px;
+}
+
+.ipv6-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ipv6-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ipv6-badge {
+  font-size: 10px;
+  color: var(--accent);
+  background: rgba(61, 220, 132, 0.1);
+  border: 1px solid rgba(61, 220, 132, 0.3);
+  border-radius: 4px;
+  padding: 2px 8px;
+}
+
+.ipv6-idle {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ipv6-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ipv6-join-row {
+  display: flex;
+  gap: 8px;
+}
+
+.ipv6-join-row input {
+  flex: 1;
+  background: var(--bg, #0d1117);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  outline: none;
+  color: var(--text);
+  font-size: 12px;
+  font-family: 'Consolas', monospace;
+  padding: 7px 10px;
+}
+
+.ipv6-join-row input:focus {
+  border-color: var(--accent);
+}
+
+.ipv6-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  padding: 7px 14px;
+  cursor: pointer;
+  transition: all 0.15s;
+  white-space: nowrap;
+}
+
+.ipv6-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ipv6-btn.primary {
+  border-color: var(--accent);
+  color: var(--accent);
+  align-self: flex-start;
+}
+
+.ipv6-btn.primary:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--bg, #fff);
+}
+
+.ipv6-btn.leave {
+  align-self: flex-start;
+  font-size: 11px;
+  padding: 5px 10px;
+}
+
+.ipv6-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.ipv6-hint {
+  font-size: 10px;
+  color: var(--text-weak);
+  line-height: 1.5;
+  margin: 0;
+}
+
+.ipv6-session {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ipv6-status-line {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.ipv6-share-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ipv6-code {
+  flex: 1;
+  font-family: 'Consolas', monospace;
+  font-size: 11px;
+  color: var(--accent);
+  background: var(--bg, #0d1117);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  word-break: break-all;
+  user-select: all;
+}

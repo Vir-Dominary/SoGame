@@ -20,9 +20,15 @@ const PluginID = "civ6.injciv6"
 
 // Plugin 将 injciv6 集成封装为 SoGame 插件。
 type Plugin struct {
-	mu       sync.Mutex // 保护 activating/injected/patchStatus（Wails 调用并发）
+	mu       sync.Mutex // 保护 activating/injected/patchStatus/ipv6（Wails 调用并发）
 	gamePath string     // 已检测到的文明6安装目录
 	injected bool       // 是否已注入
+
+	// ipv6 是 IPv6 直连会话状态（方案 A，nil = 无会话；见 ipv6session.go）。
+	ipv6 *ipv6Session
+	// ipv6FirewallActive 房主侧入站放行规则是否由本插件添加
+	//（删除与注入状态联动，见 activateIPv6HostFirewall/cleanupIPv6Firewall）。
+	ipv6FirewallActive bool
 
 	// activating 是 activate 执行中的并发互斥位：
 	// Wails 每个 JS 调用独立 goroutine，前端自动注入轮询与手动按钮
@@ -58,6 +64,14 @@ func (p *Plugin) Ready() bool {
 // CanActivate 双角色判定（§4.2 行为变更：房主不再排除——Bug 1 的
 // 待连队列在房主进程内，房主不注入则第 4+ 名玩家加入永久卡死）。
 func (p *Plugin) CanActivate(session plugin.Session) (bool, string) {
+	// IPv6 直连会话：与经典房间解耦（不检查 Connected/HostIP——
+	// IPv6 直连不经 SoGame 虚拟网，无房间概念）。
+	if _, _, isIPv6 := p.checkIPv6HostAddr(); isIPv6 {
+		if !p.Ready() {
+			return false, "未找到 injciv6 组件，请确认 bin/civ6 已安装"
+		}
+		return true, ""
+	}
 	if !session.Connected {
 		return false, "请先连接房间"
 	}
@@ -88,6 +102,45 @@ func (p *Plugin) Status(session plugin.Session) plugin.Status {
 	details["runtime_ready"] = "true"
 	if dir, err := FindRuntimeDir(); err == nil {
 		details["runtime_path"] = dir
+	}
+
+	// IPv6 直连会话：独立状态分支（不依赖经典房间连接——方案 A 语义）。
+	if session, ok := p.ipv6SessionActive(); ok {
+		details["ipv6"] = "1"
+		if auto, autoReason := p.AutoTrigger(plugin.Session{}); auto {
+			details["auto_inject"] = "1"
+		} else if autoReason != "" && autoReason != "已注入" {
+			details["auto_inject_reason"] = autoReason
+		}
+		p.mu.Lock()
+		if p.lastAutoError != "" {
+			details["last_error"] = p.lastAutoError
+		}
+		p.mu.Unlock()
+
+		if p.injected {
+			if _, _, _, gameErr := gameProcessProbe(); gameErr == nil {
+				message := fmt.Sprintf("已注入（IPv6 直连·%s）", roleLabel(session.isHost))
+				if p.patchStatus != 0 {
+					message += " · " + DescribePatchStatus(p.patchStatus)
+				}
+				return plugin.Status{State: plugin.StateActive, Message: message,
+					Details: details, Actions: p.actions(false, true)}
+			}
+			// 游戏已退出：注入与房主防火墙规则一并复位。
+			p.mu.Lock()
+			p.injected = false
+			p.patchStatus = 0
+			p.mu.Unlock()
+			p.cleanupIPv6Firewall()
+		}
+
+		message := "IPv6 直连会话进行中，等待游戏启动后自动注入"
+		if !session.isHost {
+			message = fmt.Sprintf("IPv6 直连会话进行中（目标 %s），等待游戏启动后自动注入", session.chosen)
+		}
+		return plugin.Status{State: plugin.StateReady, Message: message,
+			Details: details, Actions: p.actions(true, false)}
 	}
 
 	if !session.Connected {
@@ -125,7 +178,7 @@ func (p *Plugin) Status(session plugin.Session) plugin.Status {
 
 	// 已注入状态：显示补丁状态（游戏关闭则自动重置）。
 	if p.injected {
-		if _, _, _, gameErr := findGameProcess(); gameErr == nil {
+		if _, _, _, gameErr := gameProcessProbe(); gameErr == nil {
 			message := fmt.Sprintf("已注入（%s）", roleLabel(session.IsHost))
 			if summary := DescribePatchStatus(p.patchStatus); p.patchStatus != 0 {
 				message = fmt.Sprintf("已注入（%s）· %s", roleLabel(session.IsHost), summary)
@@ -143,8 +196,10 @@ func (p *Plugin) Status(session plugin.Session) plugin.Status {
 			}
 		}
 		// 游戏已关闭：注入状态自动重置。
+		p.mu.Lock()
 		p.injected = false
 		p.patchStatus = 0
+		p.mu.Unlock()
 	}
 
 	message := "可注入"
@@ -174,8 +229,11 @@ func roleLabel(isHost bool) string {
 var gameProcessProbe = findGameProcess
 
 // AutoTrigger 声明自动注入条件（plugin.AutoInjector 接口）：
-// 已连接房间 + 运行时就绪 + 角色可用 + 游戏进程在跑 + 当前未注入/未在执行。
-// 宿主在用户授权后据此自动执行 activate——与手动按钮同一 ExecuteAction 路径。
+// IPv6 会话激活（不依赖房间连接）或已连接房间，+ 运行时就绪 + 角色可用 +
+// 游戏进程在跑 + 当前未注入/未在执行。宿主在用户授权后据此自动执行
+// activate——与手动按钮同一 ExecuteAction 路径。
+// 游戏未启动时返回"游戏未运行"：前端轮询持续询问 = watcher 语义
+//（用户先点会话按钮后开游戏的时序天然支持）。
 func (p *Plugin) AutoTrigger(session plugin.Session) (bool, string) {
 	if p.injected {
 		return false, "已注入"
@@ -264,11 +322,11 @@ func (p *Plugin) doActivate(session plugin.Session) error {
 		return err // 人话哨兵（缺失/损坏/版本不符）
 	}
 
-	pid, _, gameName, err := findGameProcess()
+	_, gameExePath, _, err := findGameProcess()
 	if err != nil {
 		return err // "未检测到文明6 进程，请先启动游戏"
 	}
-	gamePath := filepath.Dir(mustProcessPath(pid, gameName))
+	gamePath := filepath.Dir(gameExePath)
 
 	// 记录注入前日志 offset：补丁状态只从"本次注入新增"的日志行解析
 	//（历史行属于上一次注入，混入会把已还原的补丁误报为生效）。
@@ -277,12 +335,23 @@ func (p *Plugin) doActivate(session plugin.Session) error {
 		logOffset = info.Size()
 	}
 
-	config := BuildRuntimeConfig(session.HostIP, session.IsHost)
+	// 按会话形态生成配置：IPv6 直连（mode:1）或经典虚拟网房间（mode:2）。
+	// IPv6 房主顺带放行游戏入站 UDP——游戏路径此刻才已知（按程序匹配
+	// 的规则需要 exe 路径，这是放行放在注入步而非会话步的原因）。
+	var config RuntimeConfig
+	if hostAddr, isHost, isIPv6 := p.checkIPv6HostAddr(); isIPv6 {
+		if isHost {
+			p.activateIPv6HostFirewall(gameExePath)
+		}
+		config = BuildIPv6RuntimeConfig(hostAddr, isHost)
+	} else {
+		config = BuildRuntimeConfig(session.HostIP, session.IsHost)
+	}
 	configPath, err := writeRuntimeConfig(gamePath, config)
 	if err != nil {
 		return err
 	}
-	logger.Infof("[civ6] 写入配置 %s（role=%s host=%q）", configPath, roleLabel(session.IsHost), config.HostAddress)
+	logger.Infof("[civ6] 写入配置 %s（role=%s mode=%d host=%q）", configPath, roleLabel(config.Role == icv6RoleHost), config.Mode, config.HostAddress)
 
 	exePath := filepath.Join(runtimeDir, Injciv6Exe)
 	logger.Infof("[civ6] 运行注入工具: %s", exePath)
@@ -297,7 +366,9 @@ func (p *Plugin) doActivate(session plugin.Session) error {
 
 	// 注入后轮询日志增量解析补丁状态（DLL 初始化 + 签名扫描需数秒）。
 	// 结果缓存在插件内供 Status 显示；解析不到保持 0（面板显示"状态未知"）。
+	p.mu.Lock()
 	p.patchStatus = 0
+	p.mu.Unlock()
 	for attempt := 0; attempt < 4; attempt++ {
 		time.Sleep(2 * time.Second)
 		increment, _, readErr := readLogIncrement(gamePath, logOffset)
@@ -305,7 +376,9 @@ func (p *Plugin) doActivate(session plugin.Session) error {
 			logger.Warnf("[civ6] 读取注入日志失败: %v", readErr)
 			break
 		}
+		p.mu.Lock()
 		p.patchStatus = parsePatchStatus(increment)
+		p.mu.Unlock()
 		if p.patchStatus&(patchNetIntroApplied|patchNetIntroNomatch|patchError) != 0 &&
 			p.patchStatus&(patchENetApplied|patchENetNomatch|patchError) != 0 {
 			break // 两个补丁均已见终态
@@ -345,8 +418,12 @@ func (p *Plugin) deactivate() error {
 	}
 
 	logger.Infof("[civ6] 解除注入成功（引擎补丁已随 DLL 卸载还原）")
+	p.mu.Lock()
 	p.injected = false
 	p.patchStatus = 0
+	p.mu.Unlock()
+	// IPv6 房主防火墙规则随注入结束删除（放行与注入同生命周期）。
+	p.cleanupIPv6Firewall()
 	return nil
 }
 
@@ -364,8 +441,9 @@ func classifyInjectorError(rawErr error, output string) error {
 	}
 }
 
-// mustProcessPath 由 PID 取进程路径（findGameProcess 刚刚命中过，必然可查；
-// 防御性兜底走一次按名查找）。
+// mustProcessPath 保留为防御性兜底（findGameProcess 的 PID→路径在
+// 极端竞态下可能消失，如需重试按名再查时使用；当前主路径直接用
+// findGameProcess 返回的完整路径）。
 func mustProcessPath(pid uint32, gameName string) string {
 	if path, ok := processImagePath(pid); ok {
 		return path

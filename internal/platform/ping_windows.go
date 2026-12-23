@@ -36,7 +36,7 @@ var (
 	// ErrPingTimeout 表示探测在超时窗口内未收到响应（目标不可达或链路不通）。
 	// 它是"探测结果"而非调用错误：上层据此显示"超时"而不是报错。
 	ErrPingTimeout = errors.New("ping timeout")
-	// ErrInvalidPingTarget 表示目标不是合法的 IPv4 地址。
+	// ErrInvalidPingTarget 表示目标不是合法的 IPv4/IPv6 地址。
 	ErrInvalidPingTarget = errors.New("invalid ping target")
 	// ErrPingToolUnavailable 表示探测工具本身不可用（ping.exe 无法执行——
 	// 被安全软件拦截/系统策略禁用等）。实测存在这类环境（2026-12-01：
@@ -59,6 +59,8 @@ var rttPattern = regexp.MustCompile(`(\d+)ms`)
 // 被安全策略豁免）。ping.exe 是 Windows 全量预装且长期稳定的系统组件。
 //
 // host 容忍 "ip/prefix" 形式（Room API 成员快照的 NetBirdIP 带 CIDR 后缀）。
+// IPv4 与 IPv6 双栈支持：IPv6 目标经 "ping -6" 强制 IPv6 探测
+//（IPv6 直连预检的数据源，2026-12-22 方案 A 接线）。
 // 目标不可达（超时/主机不可达）返回 ErrPingTimeout——它是"探测结果"而非
 // 调用错误；探测工具本身被拦截返回 ErrPingToolUnavailable；非法目标返回
 // ErrInvalidPingTarget。
@@ -67,11 +69,9 @@ func PingHost(host string, timeout time.Duration) (time.Duration, error) {
 		host = host[:index]
 	}
 	host = strings.TrimSpace(host)
+	host = strings.Trim(host, "[]") // 方括号包裹的 IPv6 字面量
 	ip := net.ParseIP(host)
 	if ip == nil {
-		return 0, ErrInvalidPingTarget
-	}
-	if ip.To4() == nil {
 		return 0, ErrInvalidPingTarget
 	}
 
@@ -79,8 +79,15 @@ func PingHost(host string, timeout time.Duration) (time.Duration, error) {
 	if timeoutMs < 500 {
 		timeoutMs = 500
 	}
-	// 参数经数组传给 exec（无 shell 拼接）；-w 控制单请求等待时长。
-	cmd := exec.Command(syspath.System32("ping.exe"), "-n", "1", "-w", strconv.Itoa(timeoutMs), host)
+	// 参数经数组传给 exec（无 shell 拼接）；-w 控制单请求等待时长；
+	// IPv6 目标显式 -6（ping.exe 对裸 IPv6 字面量自动选 v6，但对
+	// 特殊形态主机名可能歧义——显式声明消除不确定性）。
+	args := []string{"-n", "1", "-w", strconv.Itoa(timeoutMs)}
+	if ip.To4() == nil {
+		args = append([]string{"-6"}, args...)
+	}
+	args = append(args, host)
+	cmd := exec.Command(syspath.System32("ping.exe"), args...)
 	// 主程序是 windowsgui 子系统：必须隐藏子进程控制台，否则每次探测
 	// 都会闪现一个 ping 的黑框（诊断 D1/S1 与房间 ping 按钮共用此路径）。
 	cmd.SysProcAttr = HiddenSysProcAttr()

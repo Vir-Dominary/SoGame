@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"sogame/internal/crockford"
 )
 
 // v3 邀请码编解码测试（2026-12-22 标准化）。
@@ -172,11 +174,11 @@ func TestDecodeInviteV3RejectsCorruption(t *testing.T) {
 // runeShift 在 Crockford 字符集内换一个字符（保证篡改后仍是合法字符，
 // 测的是 crc 拦截而非字符集拒绝）。
 func runeShift(c rune) rune {
-	idx := strings.IndexRune(crockfordAlphabet, c)
+	idx := strings.IndexRune(crockford.Alphabet, c)
 	if idx < 0 {
 		return c
 	}
-	return rune(crockfordAlphabet[(idx+7)%len(crockfordAlphabet)])
+	return rune(crockford.Alphabet[(idx+7)%len(crockford.Alphabet)])
 }
 
 // ---- 测试辅助：显式构造 v1/v2（生产端已不再生成 v2，解码兼容需锁定） ----

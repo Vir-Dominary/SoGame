@@ -36,6 +36,10 @@ import {
   PluginAction,
   GetPluginAutoConsent,
   SetPluginAutoConsent,
+  Civ6IPv6StartHost,
+  Civ6IPv6Join,
+  Civ6IPv6Leave,
+  Civ6IPv6Status,
   GetMode,
   SetMode,
   GetExpressSettings,
@@ -118,6 +122,13 @@ function App() {
   const pluginConsentRef = useRef({})
   // 本次会话是否已弹过自动注入授权确认（去重，防止轮询反复打扰）
   const consentAskedRef = useRef({})
+  // 文明6 IPv6 直连（方案 A 第三入口）：插件存在时显示卡片
+  const [civ6Available, setCiv6Available] = useState(false)
+  const [ipv6Status, setIpv6Status] = useState(null)
+  const [ipv6HostCode, setIpv6HostCode] = useState('')   // 房主：生成的分享码
+  const [ipv6JoinCode, setIpv6JoinCode] = useState('')   // 客机：粘贴的分享码
+  const [ipv6Busy, setIpv6Busy] = useState('')
+  const [ipv6Copied, setIpv6Copied] = useState(false)
   const [modeSwitching, setModeSwitching] = useState(false)
   const [updateInfo, setUpdateInfo] = useState(null)
   const [updateProgress, setUpdateProgress] = useState(0)
@@ -176,6 +187,13 @@ function App() {
         setTapUpgrade(info)
       }
     }).catch(e => console.error('CheckTapDriverUpgrade failed:', e))
+
+    // 文明6 插件探测（IPv6 直连卡片显隐）+ IPv6 会话状态拉取
+    ListPlugins().then(list => {
+      const has = (list || []).some(p => p.id === 'civ6.injciv6')
+      setCiv6Available(has)
+      if (has) Civ6IPv6Status().then(s => setIpv6Status(s)).catch(() => {})
+    }).catch(() => {})
 
     // EventsOn 返回取消函数：必须在 cleanup 中注销，否则 StrictMode
     // 双执行 effect 会叠加监听器（回调重复触发）。
@@ -255,13 +273,15 @@ function App() {
     }
   }, [status])
 
-  // 连接成功后加载插件列表，并定期刷新插件状态 + 驱动自动注入
+  // 连接成功后加载插件列表，并定期刷新插件状态 + 驱动自动注入。
+  // IPv6 直连会话激活时同样驱动（不经房间连接——Status 对 IPv6 会话
+  // 返回 auto_inject 标记，游戏启动后 5s 内自动注入）。
   useEffect(() => {
-    if (status === 'connected') {
+    const ipv6Active = ipv6Status && ipv6Status.active
+    if (status === 'connected' || ipv6Active) {
       loadPlugins()
       // 每 5 秒刷新插件状态（检测游戏进程变化、注入状态等）。
-      // 同一节拍驱动自动注入：AutoTrigger 标记（房间连接+游戏在跑+未注入）
-      // 出现即按授权状态执行——"进房间自动注入"的入口即此轮询。
+      // 同一节拍驱动自动注入：AutoTrigger 标记出现即按授权状态执行。
       pluginPollRef.current = setInterval(async () => {
         try {
           const list = await ListPlugins()
@@ -278,6 +298,8 @@ function App() {
               if (statuses[p.id]) maybeAutoInjectPlugin(p.id, statuses[p.id])
             }
           }
+          // IPv6 会话状态同步（卡片显示）
+          try { setIpv6Status(await Civ6IPv6Status()) } catch (_) {}
           // 刷新调试信息
           try {
             const debug = await GetPluginDebugInfo()
@@ -293,7 +315,7 @@ function App() {
         pluginPollRef.current = null
       }
     }
-  }, [status])
+  }, [status, ipv6Status && ipv6Status.active])
 
   const loadPlugins = async () => {
     try {
@@ -352,6 +374,62 @@ function App() {
     } catch (e) {
       console.error('auto inject failed:', e)
     }
+  }
+
+  // 文明6 IPv6 直连（方案 A）：会话操作。注入由既有自动注入轮询完成
+  //（AutoTrigger 对 IPv6 会话的判定不含房间连接条件）。
+  const handleIPv6StartHost = async () => {
+    setIpv6Busy('host')
+    setErrorMsg('')
+    try {
+      await Civ6IPv6StartHost() // 分享码经状态轮询展示（ipv6Status.shareCode）
+      const s = await Civ6IPv6Status()
+      setIpv6Status(s)
+    } catch (e) {
+      setErrorMsg(String(e))
+    } finally {
+      setIpv6Busy('')
+    }
+  }
+
+  const handleIPv6Join = async () => {
+    setIpv6Busy('join')
+    setErrorMsg('')
+    try {
+      await Civ6IPv6Join(ipv6JoinCode.trim())
+      setIpv6JoinCode('')
+      const s = await Civ6IPv6Status()
+      setIpv6Status(s)
+    } catch (e) {
+      setErrorMsg(String(e))
+    } finally {
+      setIpv6Busy('')
+    }
+  }
+
+  const handleIPv6Leave = async () => {
+    setIpv6Busy('leave')
+    try {
+      await Civ6IPv6Leave()
+      const s = await Civ6IPv6Status()
+      setIpv6Status(s)
+      setIpv6HostCode('')
+    } catch (e) {
+      setErrorMsg(String(e))
+    } finally {
+      setIpv6Busy('')
+    }
+  }
+
+  const handleIPv6CopyCode = async () => {
+    try {
+      const s = await Civ6IPv6Status()
+      if (s && s.shareCode) {
+        await ClipboardSetText(s.shareCode)
+        setIpv6Copied(true)
+        setTimeout(() => setIpv6Copied(false), 2000)
+      }
+    } catch (e) { console.error('copy ipv6 share code failed:', e) }
   }
 
   const handlePluginAction = async (pluginId, actionId, opts = {}) => {
@@ -1218,6 +1296,66 @@ function App() {
                 </div>
               )}
             </>
+          )}
+
+          {/* 文明6 IPv6 直连（方案 A 第三入口）：公网直连免虚拟网，延迟最优；
+              需双方均有公网 IPv6。卡片独立于房间连接。 */}
+          {civ6Available && (
+            <div className="ipv6-card">
+              <div className="ipv6-header">
+                <span className="ipv6-title">文明6 · IPv6 直连</span>
+                <span className="ipv6-badge">免虚拟网 · 延迟最优</span>
+              </div>
+              {!(ipv6Status && ipv6Status.active) ? (
+                <div className="ipv6-idle">
+                  <div className="ipv6-actions">
+                    <button
+                      className="ipv6-btn primary"
+                      onClick={handleIPv6StartHost}
+                      disabled={ipv6Busy === 'host'}
+                    >
+                      {ipv6Busy === 'host' ? '创建中…' : '创建房间（我是房主）'}
+                    </button>
+                    <div className="ipv6-join-row">
+                      <input
+                        type="text"
+                        value={ipv6JoinCode}
+                        onChange={e => { setIpv6JoinCode(e.target.value.toUpperCase()); setErrorMsg('') }}
+                        placeholder="粘贴房主的 SGv6- 分享码"
+                      />
+                      <button
+                        className="ipv6-btn"
+                        onClick={handleIPv6Join}
+                        disabled={ipv6Busy === 'join' || !ipv6JoinCode.trim()}
+                      >
+                        {ipv6Busy === 'join' ? '加入中…' : '加入房间'}
+                      </button>
+                    </div>
+                  </div>
+                  <p className="ipv6-hint">需要双方都有公网 IPv6（大多数家庭宽带已支持）；房主创建后把分享码发给朋友即可</p>
+                </div>
+              ) : (
+                <div className="ipv6-session">
+                  <div className="ipv6-status-line">
+                    {ipv6Status.isHost ? '房主会话' : `已连接房主 ${ipv6Status.hostAddr}`}
+                    {ipv6Status.injected
+                      ? (ipv6Status.patchMsg ? ` · ${ipv6Status.patchMsg}` : ' · 已注入')
+                      : ' · 等待游戏启动后自动注入'}
+                  </div>
+                  {ipv6Status.isHost && ipv6Status.shareCode && (
+                    <div className="ipv6-share-row">
+                      <code className="ipv6-code">{ipv6Status.shareCode}</code>
+                      <button className="ipv6-btn" onClick={handleIPv6CopyCode}>
+                        {ipv6Copied ? '已复制' : '复制分享码'}
+                      </button>
+                    </div>
+                  )}
+                  <button className="ipv6-btn leave" onClick={handleIPv6Leave} disabled={ipv6Busy === 'leave'}>
+                    {ipv6Busy === 'leave' ? '结束中…' : '结束会话'}
+                  </button>
+                </div>
+              )}
+            </div>
           )}
 
           {!expressInRoom && !isConnected && !isConnecting && (

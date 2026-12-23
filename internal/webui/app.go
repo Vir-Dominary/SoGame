@@ -45,6 +45,7 @@ import (
 	"sogame/internal/platform"
 	"sogame/internal/plugin"
 	"sogame/internal/plugins"
+	"sogame/internal/plugins/civ6"
 	"sogame/internal/syspath"
 	tapadapter "sogame/internal/tap"
 	"sogame/internal/updater"
@@ -1112,6 +1113,64 @@ func (a *App) SetPluginAutoConsent(pluginID string, enabled bool) error {
 	}
 	logger.Infof("插件 %s 自动执行授权=%v", pluginID, enabled)
 	return nil
+}
+
+// ============================================================================
+// 文明6 IPv6 直连（方案 A，civ6 分支专属第三入口）
+// ============================================================================
+
+// civ6Plugin 经注册表取文明6 插件实例（类型断言到具体类型——IPv6 会话
+// 是插件特有能力，不经通用 Action 通道是因为它需要携带参数与返回值）。
+func (a *App) civ6Plugin() (*civ6.Plugin, error) {
+	instance, err := a.plugins.Get(civ6.PluginID)
+	if err != nil {
+		return nil, fmt.Errorf("文明6 插件未注册（安装可能不完整）: %w", err)
+	}
+	p, ok := instance.(*civ6.Plugin)
+	if !ok {
+		return nil, fmt.Errorf("文明6 插件类型异常，请重新安装 SoGame")
+	}
+	return p, nil
+}
+
+// Civ6IPv6StartHost 以房主身份开启 IPv6 直连会话，返回分享码
+//（发给客机：QQ/微信粘贴即可）。游戏未启动时注入由自动注入轮询在
+// 游戏启动后完成（点按钮 → 开游戏 → 5s 内自动注入）。
+func (a *App) Civ6IPv6StartHost() (string, error) {
+	p, err := a.civ6Plugin()
+	if err != nil {
+		return "", err
+	}
+	return p.StartIPv6Host()
+}
+
+// Civ6IPv6Join 以客机身份加入 IPv6 直连：解析分享码 → 逐候选预检
+//（选第一个通的）→ 建立会话。游戏未启动时同上由轮询自动注入。
+func (a *App) Civ6IPv6Join(shareCode string) error {
+	p, err := a.civ6Plugin()
+	if err != nil {
+		return err
+	}
+	return p.JoinIPv6(shareCode)
+}
+
+// Civ6IPv6Leave 结束 IPv6 会话（幂等）。已注入且游戏在跑时注入随
+// 游戏退出自然结束，房主防火墙规则在解除注入/游戏退出时清理。
+func (a *App) Civ6IPv6Leave() error {
+	p, err := a.civ6Plugin()
+	if err != nil {
+		return err
+	}
+	return p.LeaveIPv6()
+}
+
+// Civ6IPv6Status 返回 IPv6 会话面板状态（无会话时 Active=false）。
+func (a *App) Civ6IPv6Status() civ6.IPv6Status {
+	p, err := a.civ6Plugin()
+	if err != nil {
+		return civ6.IPv6Status{}
+	}
+	return p.IPv6Snapshot()
 }
 
 // ============================================================================
