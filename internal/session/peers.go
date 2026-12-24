@@ -36,6 +36,9 @@ type PeerRefreshSnapshot struct {
 	Stale         bool
 	LastRefreshAt time.Time
 	LastError     error
+	// OwnerIP 是房主心跳上报的虚拟 IP（极速模式插件会话的房主发现
+	// 单播目标；旧服务端无此字段，零值降级）。
+	OwnerIP string
 }
 
 type PeerRefresher struct {
@@ -113,6 +116,7 @@ func (r *PeerRefresher) Refresh(ctx context.Context) (PeerRefreshSnapshot, error
 	r.state = PeerRefreshSnapshot{
 		Peers:         append([]roomapi.Peer(nil), peerList.Peers...),
 		LastRefreshAt: now,
+		OwnerIP:       peerList.OwnerIP,
 	}
 	r.rateLimitUntil = time.Time{}
 	snapshot := clonePeerSnapshot(r.state)

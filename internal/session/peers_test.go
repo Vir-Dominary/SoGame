@@ -43,6 +43,40 @@ func (f *fakePeerAPI) Peers(_ context.Context, roomCode string) (roomapi.PeerLis
 	return f.response, f.err
 }
 
+// TestPeerRefresherCarriesOwnerIP：OwnerIP（房主心跳上报的虚拟 IP，插件
+// 会话的发现单播目标）必须随快照传递——丢失即极速模式客机无法定位房主。
+func TestPeerRefresherCarriesOwnerIP(t *testing.T) {
+	codes := &memoryRoomCode{value: []byte("AAAA-BBBB-CCCC")}
+	api := &fakePeerAPI{response: roomapi.PeerList{
+		RoomID:   "room-1",
+		OwnerIP:  "100.115.10.1",
+		Peers:    []roomapi.Peer{{ID: "peer-1", NetBirdIP: "100.115.10.1"}, {ID: "peer-2", NetBirdIP: "100.115.10.2"}},
+	}}
+	refresher := NewPeerRefresher(api, codes)
+	snapshot, err := refresher.Refresh(context.Background())
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if snapshot.OwnerIP != "100.115.10.1" {
+		t.Fatalf("OwnerIP 未随快照传递: got %q", snapshot.OwnerIP)
+	}
+}
+
+// TestPeerRefresherOwnerIPLegacyServer：旧服务端无 owner_ip 字段
+//（零值）——快照零值传递，调用方按缺失降级（不报错）。
+func TestPeerRefresherOwnerIPLegacyServer(t *testing.T) {
+	codes := &memoryRoomCode{value: []byte("AAAA-BBBB-CCCC")}
+	api := &fakePeerAPI{response: roomapi.PeerList{RoomID: "room-1"}}
+	refresher := NewPeerRefresher(api, codes)
+	snapshot, err := refresher.Refresh(context.Background())
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if snapshot.OwnerIP != "" {
+		t.Fatalf("旧服务端 OwnerIP 应为零值, got %q", snapshot.OwnerIP)
+	}
+}
+
 func TestPeerRefresherKeepsPreviousPeersAndMarksStaleOnFailure(t *testing.T) {
 	codes := &memoryRoomCode{value: []byte("AAAA-BBBB-CCCC")}
 	api := &fakePeerAPI{response: roomapi.PeerList{RoomID: "room-1", Peers: []roomapi.Peer{{ID: "peer-1", NetBirdIP: "100.115.10.21"}}}}

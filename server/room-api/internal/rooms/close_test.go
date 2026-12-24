@@ -284,7 +284,7 @@ func TestHeartbeatRefreshesLifetimeAndWatchdogClosesOfflineRoom(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 	// 心跳立即续命
-	if err := service.Heartbeat(context.Background(), response.RoomCode, response.OwnerToken); err != nil {
+	if err := service.Heartbeat(context.Background(), response.RoomCode, response.OwnerToken, ""); err != nil {
 		t.Fatalf("heartbeat: %v", err)
 	}
 	room, _ := database.GetRoom(context.Background(), response.RoomID)
@@ -299,7 +299,7 @@ func TestHeartbeatRefreshesLifetimeAndWatchdogClosesOfflineRoom(t *testing.T) {
 	}
 	// 把时间戳推到 10 分钟前 → 应被关闭
 	old := time.Now().UTC().Add(-10 * time.Minute)
-	if err := database.TouchOwnerHeartbeat(context.Background(), response.RoomID, old); err != nil {
+	if err := database.TouchOwnerHeartbeat(context.Background(), response.RoomID, "", old); err != nil {
 		t.Fatalf("backdate heartbeat: %v", err)
 	}
 	service.sweepOwnerOffline(context.Background(), 5*time.Minute)
@@ -308,7 +308,7 @@ func TestHeartbeatRefreshesLifetimeAndWatchdogClosesOfflineRoom(t *testing.T) {
 		t.Fatalf("offline room must be closed by watchdog, got %+v", room)
 	}
 	// 已关房间上的心跳应返回 ErrRoomClosed(驱动房主端停止心跳)
-	if err := service.Heartbeat(context.Background(), response.RoomCode, response.OwnerToken); !errors.Is(err, ErrRoomClosed) {
+	if err := service.Heartbeat(context.Background(), response.RoomCode, response.OwnerToken, ""); !errors.Is(err, ErrRoomClosed) {
 		t.Fatalf("heartbeat on closed room must be ErrRoomClosed, got %v", err)
 	}
 }
@@ -569,10 +569,10 @@ func TestSweepDoesNotKillRoomWhoseOwnerResumedHeartbeat(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 	// 房主心跳一次后离线（心跳时间被回拨到 1 小时前，制造"过期"快照）。
-	if err := service.Heartbeat(context.Background(), response.RoomCode, response.OwnerToken); err != nil {
+	if err := service.Heartbeat(context.Background(), response.RoomCode, response.OwnerToken, ""); err != nil {
 		t.Fatalf("heartbeat: %v", err)
 	}
-	if err := database.TouchOwnerHeartbeat(context.Background(), response.RoomID, time.Now().UTC().Add(-time.Hour)); err != nil {
+	if err := database.TouchOwnerHeartbeat(context.Background(), response.RoomID, "", time.Now().UTC().Add(-time.Hour)); err != nil {
 		t.Fatalf("backdate heartbeat: %v", err)
 	}
 	// 看门狗快照（此刻房间确实过期）。
@@ -581,7 +581,7 @@ func TestSweepDoesNotKillRoomWhoseOwnerResumedHeartbeat(t *testing.T) {
 		t.Fatalf("snapshot: %v", err)
 	}
 	// worker 排队期间房主恢复心跳。
-	if err := service.Heartbeat(context.Background(), response.RoomCode, response.OwnerToken); err != nil {
+	if err := service.Heartbeat(context.Background(), response.RoomCode, response.OwnerToken, ""); err != nil {
 		t.Fatalf("owner resumed heartbeat: %v", err)
 	}
 	// worker 现在持旧快照执行回收（cutoff 早于已恢复的心跳）：
@@ -619,7 +619,7 @@ func TestListStaleActiveRoomsSkipsNeverHeartbeated(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed stale: %v", err)
 	}
-	if err := database.TouchOwnerHeartbeat(ctx, "stale-heartbeat", time.Now().UTC().Add(-time.Hour)); err != nil {
+	if err := database.TouchOwnerHeartbeat(ctx, "stale-heartbeat", "", time.Now().UTC().Add(-time.Hour)); err != nil {
 		t.Fatalf("backdate heartbeat: %v", err)
 	}
 

@@ -125,8 +125,11 @@ type PeerView struct {
 }
 
 type PeerResponse struct {
-	RoomID string     `json:"room_id"`
+	RoomID string `json:"room_id"`
 	Peers  []PeerView `json:"peers"`
+	// OwnerIP 是房主心跳上报的虚拟 IP（极速模式插件会话的发现单播
+	// 目标；旧服务端/未上报为空串，客户端按缺失降级）。
+	OwnerIP string `json:"owner_ip,omitempty"`
 }
 
 func New(s *store.Store, nb NetBirdAPI, cfg Config) *Service {
@@ -545,7 +548,12 @@ func (s *Service) Peers(ctx context.Context, code string) (PeerResponse, error) 
 	if err != nil {
 		return PeerResponse{}, err
 	}
-	response := PeerResponse{RoomID: room.ID, Peers: []PeerView{}}
+	// 房主虚拟 IP：随房主心跳更新（读失败不影响成员列表——降级为空）。
+	ownerIP, ipErr := s.store.OwnerIP(ctx, room.ID)
+	if ipErr != nil {
+		ownerIP = ""
+	}
+	response := PeerResponse{RoomID: room.ID, Peers: []PeerView{}, OwnerIP: ownerIP}
 	for _, peer := range peers {
 		inRoom := false
 		for _, group := range peer.Groups {
@@ -586,9 +594,11 @@ func (s *Service) Close(ctx context.Context, code, ownerToken string) error {
 	return s.teardownRoom(ctx, room, "owner_left", 0)
 }
 
-// Heartbeat 房主心跳：验证令牌并刷新存活时间。房间已关闭时返回 ErrRoomClosed，
-// 让房主客户端尽快停止心跳并转本地无房态。
-func (s *Service) Heartbeat(ctx context.Context, code, ownerToken string) error {
+// Heartbeat 房主心跳：验证令牌并刷新存活时间；peerIP 是房主随心跳
+// 上报的本机虚拟 IP（极速模式插件会话的"房主发现单播目标"来源，
+// 空串保持已记录值——旧版客户端不带此字段）。房间已关闭时返回
+// ErrRoomClosed，让房主客户端尽快停止心跳并转本地无房态。
+func (s *Service) Heartbeat(ctx context.Context, code, ownerToken, peerIP string) error {
 	room, err := s.lookupRoomByCode(ctx, code)
 	if errors.Is(err, store.ErrNotFound) {
 		return ErrInvalidRoom
@@ -612,7 +622,7 @@ func (s *Service) Heartbeat(ctx context.Context, code, ownerToken string) error 
 	if err := verifyOwnerToken(room, ownerToken); err != nil {
 		return err
 	}
-	return s.store.TouchOwnerHeartbeat(ctx, room.ID, time.Now().UTC())
+	return s.store.TouchOwnerHeartbeat(ctx, room.ID, peerIP, time.Now().UTC())
 }
 
 // StartOwnerWatchdog 周期清扫"房主离线超时"的房间，并顺带清理超期的

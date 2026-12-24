@@ -1043,15 +1043,43 @@ func (a *App) GetLogContent() string {
 
 func (a *App) pluginSession() plugin.Session {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	classicConnected := a.state == StateConnected || a.state == StateConnecting
+	cfgSnapshot := a.cfg
+	express := a.express
+	a.mu.Unlock()
+
+	// 极速模式插件会话（方案 1 接入）：已连接状态（P2P/中继）等效
+	// 经典模式的 Connected；房主判定用房主标志（Bug 1 修复点在房主
+	// 进程，房主也必须注入）；HostIP 用服务端下发的房主虚拟 IP
+	//（civ6 插件 mode:2 的游戏发现单播目标——NetBird L3 网络广播
+	// 不可达，必须单播）。旧服务端无 owner_ip 字段时为空串：插件
+	// CanActivate 拒绝并提示"邀请码缺少房主 IP"（优雅降级——
+	// 极速会话不自动注入，补丁与发现均不生效但无副作用）。
+	if express != nil {
+		if expressState := express.GetState(); expressState.State == "ConnectedP2P" || expressState.State == "ConnectedRelay" {
+			hostIP := expressState.OwnerIP
+			if expressState.IsOwner {
+				// 房主视角：本机即目标，无需外部地址。
+				hostIP = expressState.LocalIP
+			}
+			return plugin.Session{
+				Connected: true,
+				IsHost:    expressState.IsOwner,
+				MyIP:      expressState.LocalIP,
+				HostIP:    hostIP,
+				Community: cfgSnapshot.Community,
+				Supernode: cfgSnapshot.Supernode,
+			}
+		}
+	}
 
 	return plugin.Session{
-		Connected: a.state == StateConnected || a.state == StateConnecting,
+		Connected: classicConnected,
 		IsHost:    a.isHost,
-		MyIP:      a.cfg.IP,
+		MyIP:      cfgSnapshot.IP,
 		HostIP:    a.hostIP,
-		Community: a.cfg.Community,
-		Supernode: a.cfg.Supernode,
+		Community: cfgSnapshot.Community,
+		Supernode: cfgSnapshot.Supernode,
 	}
 }
 

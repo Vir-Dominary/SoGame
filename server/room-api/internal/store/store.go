@@ -120,6 +120,9 @@ CREATE TABLE IF NOT EXISTS operations (
 		{"last_owner_heartbeat", "ALTER TABLE rooms ADD COLUMN last_owner_heartbeat INTEGER"},
 		{"closed_at", "ALTER TABLE rooms ADD COLUMN closed_at INTEGER"},
 		{"closed_reason", "ALTER TABLE rooms ADD COLUMN closed_reason TEXT NOT NULL DEFAULT ''"},
+		// owner_ip 是房主上报的本机虚拟 IP：极速模式插件会话据此下发
+		// "房主发现单播目标"（客户端 owner-IP 通道，方案 1 极速接入）。
+		{"owner_ip", "ALTER TABLE rooms ADD COLUMN owner_ip TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := s.ensureRoomColumn(ctx, column.name, column.ddl); err != nil {
 			return err
@@ -237,9 +240,23 @@ func (s *Store) SetOwnerTokenHash(ctx context.Context, roomID, tokenHash string)
 }
 
 // TouchOwnerHeartbeat 记录房主心跳时间。
-func (s *Store) TouchOwnerHeartbeat(ctx context.Context, roomID string, at time.Time) error {
-	_, err := s.DB.ExecContext(ctx, `UPDATE rooms SET last_owner_heartbeat=? WHERE id=?`, at.UnixNano(), roomID)
+// TouchOwnerHeartbeat 记录房主心跳并同步其上报的虚拟 IP（owner_ip）。
+// ownerIP 为空串时保持原值（旧版客户端心跳不带 IP，不应清空已记录地址）。
+func (s *Store) TouchOwnerHeartbeat(ctx context.Context, roomID, ownerIP string, at time.Time) error {
+	_, err := s.DB.ExecContext(ctx,
+		`UPDATE rooms SET last_owner_heartbeat=?, owner_ip=CASE WHEN ?='' THEN owner_ip ELSE ? END WHERE id=?`,
+		at.UnixNano(), ownerIP, ownerIP, roomID)
 	return err
+}
+
+// OwnerIP 返回房主上报的虚拟 IP（未上报为空串；房间不存在返回错误）。
+func (s *Store) OwnerIP(ctx context.Context, roomID string) (string, error) {
+	var ownerIP string
+	err := s.DB.QueryRowContext(ctx, `SELECT owner_ip FROM rooms WHERE id=?`, roomID).Scan(&ownerIP)
+	if err != nil {
+		return "", err
+	}
+	return ownerIP, nil
 }
 
 // MarkRoomClosed 将房间标记为已关闭（含原因与时刻）。

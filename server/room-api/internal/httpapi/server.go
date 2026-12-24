@@ -240,12 +240,15 @@ func (s *Server) roomAction(w *statusWriter, r *http.Request) {
 		}
 		var request struct {
 			OwnerToken string `json:"owner_token"`
+			// PeerIP 是房主上报的本机虚拟 IP（可选：旧版客户端不带；
+			// 极速模式插件会话的房主发现单播目标来源）。
+			PeerIP string `json:"peer_ip,omitempty"`
 		}
 		if !decodeJSON(w, r, s.cfg.MaxBodyBytes, &request) || strings.TrimSpace(request.OwnerToken) == "" {
 			writeError(w, http.StatusBadRequest, "invalid request")
 			return
 		}
-		err := s.rooms.Heartbeat(r.Context(), code, request.OwnerToken)
+		err := s.rooms.Heartbeat(r.Context(), code, request.OwnerToken, strings.TrimSpace(request.PeerIP))
 		switch {
 		case err == nil:
 			w.WriteHeader(http.StatusNoContent)

@@ -285,10 +285,12 @@ function App() {
 
   // 连接成功后加载插件列表，并定期刷新插件状态 + 驱动自动注入。
   // IPv6 直连会话激活时同样驱动（不经房间连接——Status 对 IPv6 会话
-  // 返回 auto_inject 标记，游戏启动后 5s 内自动注入）。
+  // 返回 auto_inject 标记，游戏启动后 5s 内自动注入）。极速模式连接中
+  //（expressInRoom：已连接或 P2P/中继）同样驱动插件轮询与自动注入
+  //（方案 1：极速模式插件会话接入）。
   useEffect(() => {
     const ipv6Active = ipv6Status && ipv6Status.active
-    if (status === 'connected' || ipv6Active) {
+    if (status === 'connected' || expressInRoom || ipv6Active) {
       loadPlugins()
       // 每 5 秒刷新插件状态（检测游戏进程变化、注入状态等）。
       // 同一节拍驱动自动注入：AutoTrigger 标记出现即按授权状态执行。
@@ -325,7 +327,7 @@ function App() {
         pluginPollRef.current = null
       }
     }
-  }, [status, ipv6Status && ipv6Status.active])
+  }, [status, expressInRoom, ipv6Status && ipv6Status.active])
 
   // IPv6 会话激活时自动选中"文明六专属链路"选项卡（会话进行中锁定
   // 该链路视图，经典/极速选项卡随之禁用——对齐连接中的模式锁定行为）。

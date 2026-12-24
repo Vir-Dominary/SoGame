@@ -160,6 +160,7 @@ export namespace app {
 	    relayEnabled: boolean;
 	    relayBlocked: boolean;
 	    isOwner: boolean;
+	    ownerIp?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new ExpressState(source);
@@ -184,6 +185,7 @@ export namespace app {
 	        this.relayEnabled = source["relayEnabled"];
 	        this.relayBlocked = source["relayBlocked"];
 	        this.isOwner = source["isOwner"];
+	        this.ownerIp = source["ownerIp"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

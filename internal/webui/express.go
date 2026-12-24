@@ -65,6 +65,9 @@ type ExpressState struct {
 	RelayBlocked bool `json:"relayBlocked"`
 	// IsOwner 本机是当前房间的创建者(房主)：UI 据此把"离开"换成"解散房间"。
 	IsOwner bool `json:"isOwner"`
+	// OwnerIP 房主心跳上报的虚拟 IP（极速模式插件会话的房主发现
+	// 单播目标；旧服务端/房主未上报为空串，插件按缺失降级）。
+	OwnerIP string `json:"ownerIp,omitempty"`
 }
 
 // ExpressPeer 是房间内的一个成员。
@@ -720,6 +723,7 @@ func (c *ExpressController) refreshRoomView(ctx context.Context) {
 	c.state.HasSavedRoom = view.ResumePending
 	c.state.Disconnected = view.Disconnected
 	c.state.IsOwner = view.IsOwner
+	c.state.OwnerIP = view.OwnerIP
 	// 安全红线：轮询路径不得把明文房间码塞进状态快照——房间码是入会凭证，
 	// 高频快照与事件广播会把它常驻到前端 JS 状态里。完整房间码只经
 	// ExpressRevealRoomCode 按需获取（前端复制/展示动作触发），

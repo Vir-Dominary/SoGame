@@ -87,9 +87,11 @@ type OwnerTokenStorage interface {
 
 // OwnerAPI 是房主才能调用的服务端动作（关闭 / 心跳）。RoomAPI 的具体实现
 // 若同时实现该接口,房主能力自动生效（与 PeerAPI 同款注入模式）。
+// Heartbeat 的 peerIP 是房主随心跳上报的本机虚拟 IP（极速模式插件会话的
+// 房主发现单播目标来源；空串服务端保持原值）。
 type OwnerAPI interface {
 	CloseRoom(ctx context.Context, roomCode, ownerToken string) error
-	Heartbeat(ctx context.Context, roomCode, ownerToken string) error
+	Heartbeat(ctx context.Context, roomCode, ownerToken, peerIP string) error
 }
 
 type TransactionError struct {
@@ -216,6 +218,9 @@ type RoomViewSnapshot struct {
 	// IsOwner 表示当前房间由本机创建(房主):UI 据此把"离开"换成"解散",
 	// 服务端以房主令牌校验。
 	IsOwner bool
+	// OwnerIP 是房主心跳上报的虚拟 IP（房主侧插件会话的发现单播目标；
+	// 旧服务端/房主未上报为空串，插件按缺失降级）。
+	OwnerIP string
 }
 
 func (s *Service) View(ctx context.Context) (RoomViewSnapshot, error) {
@@ -338,6 +343,7 @@ func (s *Service) View(ctx context.Context) (RoomViewSnapshot, error) {
 		view.Peers = excludeLocalPeer(peerSnapshot.Peers, localIP)
 		view.PeersStale = peerSnapshot.Stale
 		view.LastPeerRefresh = peerSnapshot.LastRefreshAt
+		view.OwnerIP = peerSnapshot.OwnerIP
 		facts.OtherRoomPeerCount = len(view.Peers)
 		facts.PeerConnectionTimedOut = s.updatePeerWait(status.Peers, view.Peers, facts.OtherRoomPeerCount)
 		view.Session = s.machine.Apply(facts)
@@ -962,8 +968,15 @@ func (s *Service) startOwnerHeartbeat() {
 					clearBytes(token)
 					return
 				}
-				hbCtx, hbCancel := context.WithTimeout(ctx, 10*time.Second)
-				err = ownerAPI.Heartbeat(hbCtx, string(code), string(token))
+			hbCtx, hbCancel := context.WithTimeout(ctx, 10*time.Second)
+			// 房主心跳附带本机虚拟 IP：服务端随 peers 响应下发，
+			// 极速模式插件会话据此获得"房主发现单播目标"。
+			// lastLocalIP 是 View 轮询缓存的观察值（enroll 后首跳
+			// 可能尚未就绪——空串时服务端保持原值，后续心跳补齐）。
+			s.mu.Lock()
+			heartbeatPeerIP := s.lastLocalIP
+			s.mu.Unlock()
+			err = ownerAPI.Heartbeat(hbCtx, string(code), string(token), heartbeatPeerIP)
 				hbCancel()
 				clearBytes(token)
 				clearBytes(code)

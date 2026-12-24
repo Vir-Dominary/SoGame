@@ -185,6 +185,9 @@ type Peer struct {
 type PeerList struct {
 	RoomID string
 	Peers  []Peer
+	// OwnerIP 是房主心跳上报的虚拟 IP（房主侧插件会话的发现单播
+	// 目标；旧服务端/未上报为空串，调用方按缺失降级）。
+	OwnerIP string
 }
 
 type Client struct {
@@ -351,23 +354,29 @@ func newJoinIdempotencyKey() (string, error) {
 // CloseRoom 房主解散房间：房主令牌校验失败返回 403（HTTPError,码 invalid_request 之外的
 // 显式 StatusCode=403）；已关闭视为幂等成功。成员调用无意义，服务端会拒绝。
 func (c *Client) CloseRoom(ctx context.Context, roomCode, ownerToken string) error {
-	return c.postOwnerAction(ctx, roomCode, "close", ownerToken)
+	return c.postOwnerAction(ctx, roomCode, "close", ownerToken, "")
 }
 
 // Heartbeat 房主心跳：服务端重置房主在线计时；房间已关闭时返回 410（ErrorRoomClosed），
 // 客户端应据此本地清理并停止心跳。
-func (c *Client) Heartbeat(ctx context.Context, roomCode, ownerToken string) error {
-	return c.postOwnerAction(ctx, roomCode, "heartbeat", ownerToken)
+// Heartbeat 房主心跳（每 60s）并上报本机虚拟 IP：服务端随 peers 响应
+// 下发该地址，极速模式插件会话据此获得"房主发现单播目标"。
+// peerIP 为空串时服务端保持已记录值（旧版语义不变）。
+func (c *Client) Heartbeat(ctx context.Context, roomCode, ownerToken, peerIP string) error {
+	return c.postOwnerAction(ctx, roomCode, "heartbeat", ownerToken, peerIP)
 }
 
-func (c *Client) postOwnerAction(ctx context.Context, roomCode, action, ownerToken string) error {
+func (c *Client) postOwnerAction(ctx context.Context, roomCode, action, ownerToken string, peerIP string) error {
 	roomCode, err := normalizeRoomCode(roomCode)
 	if err != nil {
 		return err
 	}
+	// peer_ip 仅心跳动作携带（Close 等其他 owner 动作传空——
+	// 服务端对该字段 omitempty，空串不更新已记录地址）。
 	body, err := json.Marshal(struct {
 		OwnerToken string `json:"owner_token"`
-	}{OwnerToken: ownerToken})
+		PeerIP     string `json:"peer_ip,omitempty"`
+	}{OwnerToken: ownerToken, PeerIP: peerIP})
 	if err != nil {
 		return errors.New("encode owner action request")
 	}
@@ -403,7 +412,7 @@ func (c *Client) Peers(ctx context.Context, roomCode string) (PeerList, error) {
 			Hostname:  peer.Hostname,
 		})
 	}
-	return PeerList{RoomID: response.RoomID, Peers: peers}, nil
+	return PeerList{RoomID: response.RoomID, Peers: peers, OwnerIP: response.OwnerIP}, nil
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body []byte, headers map[string]string, target any) error {
@@ -584,7 +593,9 @@ func (r *enrollmentResponse) enrollment(requireRoomCode bool, joinedCode string)
 
 type peerListResponse struct {
 	RoomID string `json:"room_id"`
-	Peers  []struct {
+	// OwnerIP 房主心跳上报的虚拟 IP（旧服务端无此字段，零值降级）。
+	OwnerIP string `json:"owner_ip"`
+	Peers   []struct {
 		ID        string `json:"id"`
 		Name      string `json:"name"`
 		NetBirdIP string `json:"netbird_ip"`
