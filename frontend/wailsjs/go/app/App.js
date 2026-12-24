@@ -10,6 +10,10 @@ export function CheckUpdate() {
   return window['go']['app']['App']['CheckUpdate']();
 }
 
+export function Civ6IPv6Capable() {
+  return window['go']['app']['App']['Civ6IPv6Capable']();
+}
+
 export function Civ6IPv6Join(arg1) {
   return window['go']['app']['App']['Civ6IPv6Join'](arg1);
 }

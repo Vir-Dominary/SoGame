@@ -11,6 +11,8 @@ export function CheckTapDriverUpgrade():Promise<app.TapUpgradeInfo>;
 
 export function CheckUpdate():Promise<updater.UpdateInfo>;
 
+export function Civ6IPv6Capable():Promise<boolean>;
+
 export function Civ6IPv6Join(arg1:string):Promise<void>;
 
 export function Civ6IPv6Leave():Promise<void>;

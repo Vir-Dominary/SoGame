@@ -1173,6 +1173,14 @@ func (a *App) Civ6IPv6Status() civ6.IPv6Status {
 	return p.IPv6Snapshot()
 }
 
+// Civ6IPv6Capable 报告本机是否具备公网 IPv6 环境（"文明六专属链路"
+// 选项卡的置灰判定）。枚举失败（无公网 IPv6/接口异常）一律 false——
+// 置灰提示由前端负责，不区分失败原因。
+func (a *App) Civ6IPv6Capable() bool {
+	_, err := civ6.EnumerateHostIPv6()
+	return err == nil
+}
+
 // ============================================================================
 // 联机模式 API
 // ============================================================================

@@ -40,6 +40,7 @@ import {
   Civ6IPv6Join,
   Civ6IPv6Leave,
   Civ6IPv6Status,
+  Civ6IPv6Capable,
   GetMode,
   SetMode,
   GetExpressSettings,
@@ -122,8 +123,13 @@ function App() {
   const pluginConsentRef = useRef({})
   // 本次会话是否已弹过自动注入授权确认（去重，防止轮询反复打扰）
   const consentAskedRef = useRef({})
-  // 文明6 IPv6 直连（方案 A 第三入口）：插件存在时显示卡片
+  // 文明6 IPv6 直连（方案 A 第三入口）："文明六专属链路"选项卡（与
+  // 经典/极速同排）。civ6Available = 插件在装（false 时选项卡不渲染——
+  // 功能不存在）；ipv6Capable = 本机有公网 IPv6（false 时置灰 + 悬停
+  // 提示——功能存在但网络环境不支持）。
   const [civ6Available, setCiv6Available] = useState(false)
+  const [ipv6Capable, setIpv6Capable] = useState(false)
+  const [ipv6TabSelected, setIpv6TabSelected] = useState(false)
   const [ipv6Status, setIpv6Status] = useState(null)
   const [ipv6HostCode, setIpv6HostCode] = useState('')   // 房主：生成的分享码
   const [ipv6JoinCode, setIpv6JoinCode] = useState('')   // 客机：粘贴的分享码
@@ -188,11 +194,15 @@ function App() {
       }
     }).catch(e => console.error('CheckTapDriverUpgrade failed:', e))
 
-    // 文明6 插件探测（IPv6 直连卡片显隐）+ IPv6 会话状态拉取
+    // 文明6 插件探测（IPv6 直连卡片显隐）+ IPv6 会话状态拉取 +
+    // 本机公网 IPv6 能力探测（选项卡置灰判定，异步无阻塞）。
     ListPlugins().then(list => {
       const has = (list || []).some(p => p.id === 'civ6.injciv6')
       setCiv6Available(has)
-      if (has) Civ6IPv6Status().then(s => setIpv6Status(s)).catch(() => {})
+      if (has) {
+        Civ6IPv6Status().then(s => setIpv6Status(s)).catch(() => {})
+        Civ6IPv6Capable().then(ok => setIpv6Capable(ok === true)).catch(() => setIpv6Capable(false))
+      }
     }).catch(() => {})
 
     // EventsOn 返回取消函数：必须在 cleanup 中注销，否则 StrictMode
@@ -316,6 +326,29 @@ function App() {
       }
     }
   }, [status, ipv6Status && ipv6Status.active])
+
+  // IPv6 会话激活时自动选中"文明六专属链路"选项卡（会话进行中锁定
+  // 该链路视图，经典/极速选项卡随之禁用——对齐连接中的模式锁定行为）。
+  useEffect(() => {
+    if (ipv6Status && ipv6Status.active) {
+      setIpv6TabSelected(true)
+    }
+  }, [ipv6Status && ipv6Status.active])
+
+  // 选项卡切换 handler：文明六专属链路是纯前端视图态（不经后端
+  // SetMode——IPv6 直连不建立虚拟网）；切回经典/极速时若模式不同
+  // 则走既有模式切换（same-mode guard 在 handleSwitchMode 内）。
+  const ipv6SessionActive = !!(ipv6Status && ipv6Status.active)
+  const selectClassicTab = () => {
+    if (ipv6SessionActive) return
+    setIpv6TabSelected(false)
+    if (appMode !== 'classic') handleSwitchMode('classic')
+  }
+  const selectExpressTab = () => {
+    if (ipv6SessionActive) return
+    setIpv6TabSelected(false)
+    if (appMode !== 'express') handleSwitchMode('express')
+  }
 
   const loadPlugins = async () => {
     try {
@@ -1116,28 +1149,41 @@ function App() {
         </div>
 
         <div className="main-area">
-          {/* 联机模式切换：经典 / 极速 */}
+          {/* 联机模式切换：经典 / 极速 / 文明六专属链路（civ6 插件在装时显示；
+              无公网 IPv6 环境置灰 + 悬停提示） */}
           <div className="app-mode-tabs">
             <button
-              className={`app-mode-tab ${appMode === 'classic' ? 'active' : ''}`}
-              onClick={() => handleSwitchMode('classic')}
-              disabled={modeSwitching || isConnected || isConnecting || expressInRoom}
+              className={`app-mode-tab ${!ipv6TabSelected && appMode === 'classic' ? 'active' : ''}`}
+              onClick={selectClassicTab}
+              disabled={modeSwitching || isConnected || isConnecting || expressInRoom || ipv6SessionActive}
               title="n2n + TAP 网卡"
             >
               经典模式
             </button>
             <button
-              className={`app-mode-tab ${appMode === 'express' ? 'active' : ''}`}
-              onClick={() => handleSwitchMode('express')}
-              disabled={modeSwitching || isConnected || isConnecting || expressInRoom}
+              className={`app-mode-tab ${!ipv6TabSelected && appMode === 'express' ? 'active' : ''}`}
+              onClick={selectExpressTab}
+              disabled={modeSwitching || isConnected || isConnecting || expressInRoom || ipv6SessionActive}
               title="极速模式"
             >
               极速模式
             </button>
+            {civ6Available && (
+              <button
+                className={`app-mode-tab ${ipv6TabSelected ? 'active' : ''}`}
+                onClick={() => setIpv6TabSelected(true)}
+                disabled={!ipv6Capable || isConnected || isConnecting || expressInRoom}
+                title={!ipv6Capable
+                  ? '您当前的网络环境不支持此链路，请更换网络或使用经典/极速模式'
+                  : '文明6 IPv6 直连（需双方均有公网 IPv6）'}
+              >
+                文明六专属链路
+              </button>
+            )}
           </div>
 
           {/* ========== 公共 UI：模式选项卡（经典/极速共用） ========== */}
-          {!expressInRoom && !isConnected && !isConnecting && (
+          {!expressInRoom && !isConnected && !isConnecting && !ipv6TabSelected && (
             <div className="mode-tabs">
               <button className={`mode-tab ${tabMode === 'join' ? 'active' : ''}`} onClick={() => { setTabMode('join'); setErrorMsg('') }}>加入房间</button>
               <button className={`mode-tab ${tabMode === 'create' ? 'active' : ''}`} onClick={() => { setTabMode('create'); setErrorMsg('') }}>创建房间</button>
@@ -1145,7 +1191,7 @@ function App() {
           )}
 
           {/* ========== 经典模式：加入/创建房间 ========== */}
-          {!expressInRoom && appMode === 'classic' && !isConnected && !isConnecting && (
+          {!expressInRoom && !ipv6TabSelected && appMode === 'classic' && !isConnected && !isConnecting && (
             <>
               {tabMode === 'join' && (
                 <div className="invite-section"><div className="field"><label>房间链接</label>
@@ -1176,7 +1222,7 @@ function App() {
           )}
 
           {/* ========== 极速模式：加入/创建房间 ========== */}
-          {!expressInRoom && appMode === 'express' && !isConnected && !isConnecting && (
+          {!expressInRoom && !ipv6TabSelected && appMode === 'express' && !isConnected && !isConnecting && (
             <div className="invite-section">
               <div className="field"><label>昵称</label><input type="text" value={expressNickname} onChange={e => { setExpressNickname(e.target.value); setErrorMsg('') }} placeholder="您的昵称" maxLength={32} /></div>
               {tabMode === 'join' && (<div className="field"><label>房间码</label><input type="text" value={expressRoomCode} onChange={e => { setExpressRoomCode(e.target.value.toUpperCase()); setErrorMsg('') }} placeholder="XXXX-XXXX-XXXX" maxLength={14} /></div>)}
@@ -1298,9 +1344,9 @@ function App() {
             </>
           )}
 
-          {/* 文明6 IPv6 直连（方案 A 第三入口）：公网直连免虚拟网，延迟最优；
-              需双方均有公网 IPv6。卡片独立于房间连接。 */}
-          {civ6Available && (
+          {/* 文明六专属链路选项卡内容（IPv6 直连）：公网直连免虚拟网，
+              延迟最优；需双方均有公网 IPv6。选中选项卡时作为模式内容区渲染。 */}
+          {ipv6TabSelected && civ6Available && (
             <div className="ipv6-card">
               <div className="ipv6-header">
                 <span className="ipv6-title">文明6 · IPv6 直连</span>
@@ -1358,7 +1404,7 @@ function App() {
             </div>
           )}
 
-          {!expressInRoom && !isConnected && !isConnecting && (
+          {!expressInRoom && !isConnected && !isConnecting && !ipv6TabSelected && (
             <div className="nat-card">
               {natDetecting ? (
                 <div className="nat-detecting">
