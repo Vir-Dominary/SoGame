@@ -1728,37 +1728,10 @@ body {
   padding: 2px 8px;
 }
 
-.ipv6-idle {
+.ipv6-session {
   display: flex;
   flex-direction: column;
   gap: 10px;
-}
-
-.ipv6-actions {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.ipv6-join-row {
-  display: flex;
-  gap: 8px;
-}
-
-.ipv6-join-row input {
-  flex: 1;
-  background: var(--bg, #0d1117);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  outline: none;
-  color: var(--text);
-  font-size: 12px;
-  font-family: 'Consolas', monospace;
-  padding: 7px 10px;
-}
-
-.ipv6-join-row input:focus {
-  border-color: var(--accent);
 }
 
 .ipv6-btn {

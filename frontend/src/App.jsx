@@ -1184,8 +1184,8 @@ function App() {
             )}
           </div>
 
-          {/* ========== 公共 UI：模式选项卡（经典/极速共用） ========== */}
-          {!expressInRoom && !isConnected && !isConnecting && !ipv6TabSelected && (
+          {/* ========== 公共 UI：模式选项卡（经典/极速/文明六专属链路共用） ========== */}
+          {!expressInRoom && !isConnected && !isConnecting && !ipv6SessionActive && (
             <div className="mode-tabs">
               <button className={`mode-tab ${tabMode === 'join' ? 'active' : ''}`} onClick={() => { setTabMode('join'); setErrorMsg('') }}>加入房间</button>
               <button className={`mode-tab ${tabMode === 'create' ? 'active' : ''}`} onClick={() => { setTabMode('create'); setErrorMsg('') }}>创建房间</button>
@@ -1346,43 +1346,33 @@ function App() {
             </>
           )}
 
-          {/* 文明六专属链路选项卡内容（IPv6 直连）：公网直连免虚拟网，
-              延迟最优；需双方均有公网 IPv6。选中选项卡时作为模式内容区渲染。 */}
+          {/* 文明六专属链路选项卡内容（IPv6 直连）：表单结构与经典/极速模式
+              一致（mode-tabs 驱动 tabMode 分支 + field + generate-btn）；
+              会话激活后切换为会话视图（状态/分享码/结束）——对齐经典/极速
+              "连接后隐藏表单"的行为。 */}
           {ipv6TabSelected && civ6Available && (
-            <div className="ipv6-card">
-              <div className="ipv6-header">
-                <span className="ipv6-title">文明6 · IPv6 直连</span>
-                <span className="ipv6-badge">免虚拟网 · 延迟最优</span>
-              </div>
-              {!(ipv6Status && ipv6Status.active) ? (
-                <div className="ipv6-idle">
-                  <div className="ipv6-actions">
-                    <button
-                      className="ipv6-btn primary"
-                      onClick={handleIPv6StartHost}
-                      disabled={ipv6Busy === 'host'}
-                    >
-                      {ipv6Busy === 'host' ? '创建中…' : '创建房间（我是房主）'}
-                    </button>
-                    <div className="ipv6-join-row">
-                      <input
-                        type="text"
-                        value={ipv6JoinCode}
-                        onChange={e => { setIpv6JoinCode(e.target.value.toUpperCase()); setErrorMsg('') }}
-                        placeholder="粘贴房主的 SGv6- 分享码"
-                      />
-                      <button
-                        className="ipv6-btn"
-                        onClick={handleIPv6Join}
-                        disabled={ipv6Busy === 'join' || !ipv6JoinCode.trim()}
-                      >
-                        {ipv6Busy === 'join' ? '加入中…' : '加入房间'}
-                      </button>
-                    </div>
+            !(ipv6Status && ipv6Status.active) ? (
+              <div className="invite-section">
+                {tabMode === 'join' && (
+                  <div className="field"><label>分享码</label>
+                    <input type="text" value={ipv6JoinCode} onChange={e => { setIpv6JoinCode(e.target.value.toUpperCase()); setErrorMsg('') }} placeholder="粘贴房主的 SGv6- 分享码" maxLength={64} />
                   </div>
-                  <p className="ipv6-hint">需要双方都有公网 IPv6（大多数家庭宽带已支持）；房主创建后把分享码发给朋友即可</p>
+                )}
+                <button
+                  className={`generate-btn ${(ipv6Busy === 'host' || ipv6Busy === 'join') ? 'loading-bar' : ''}`}
+                  onClick={tabMode === 'create' ? handleIPv6StartHost : handleIPv6Join}
+                  disabled={ipv6Busy !== '' || (tabMode === 'join' && !ipv6JoinCode.trim())}
+                >
+                  {ipv6Busy === 'host' ? '创建中...' : ipv6Busy === 'join' ? '加入中...' : (tabMode === 'create' ? '创建房间' : '加入房间')}
+                </button>
+                <p className="ipv6-hint">需要双方都有公网 IPv6（大多数家庭宽带已支持）；房主创建后把分享码发给朋友即可</p>
+              </div>
+            ) : (
+              <div className="ipv6-card">
+                <div className="ipv6-header">
+                  <span className="ipv6-title">文明6 · IPv6 直连</span>
+                  <span className="ipv6-badge">免虚拟网 · 延迟最优</span>
                 </div>
-              ) : (
                 <div className="ipv6-session">
                   <div className="ipv6-status-line">
                     {ipv6Status.isHost ? '房主会话' : `已连接房主 ${ipv6Status.hostAddr}`}
@@ -1402,8 +1392,8 @@ function App() {
                     {ipv6Busy === 'leave' ? '结束中…' : '结束会话'}
                   </button>
                 </div>
-              )}
-            </div>
+              </div>
+            )
           )}
 
           {!expressInRoom && !isConnected && !isConnecting && !ipv6TabSelected && (
